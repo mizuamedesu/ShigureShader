@@ -7,12 +7,13 @@ UE 5.5向けのキャラクターNPRプラグインです。Unreal Engine本体�
 
 - Body / Skin: 暖色・寒色の2本のライティングランプ、広く柔らかいマット影、AO、抑制したスペキュラ、リム
 - Face: 頭部座標で左右反転するFace SDF方式（SDF未指定時は解析的な代替陰影）
-- Face: 頬・鼻・顎に頂点法線由来の球体的な明暗を入れず、頭部座標のSDFと実遮蔽影だけを使用
+- Face: 頬・鼻・顎に頂点法線由来の球体的な明暗を入れず、頭部座標のSDFを使用
+- Face Shadow: 顔・目・眉・口・前髪セクションの自己投影を切り、顔の局所的な3D影を作らない
 - Hair: 接線方向の二重異方性ハイライト
 - Eye: 低コントラスト陰影と小さな角膜ハイライト
 - Face Overlay: 目・虹彩・ハイライト・アイライン・眉だけを前髪越しに薄く表示（口・肌は対象外）
 - Outline: Leader Poseで追従する第2スキンメッシュの反転ハル
-- Runtime: Directional Lightと頭部軸をDynamic Material Instanceへ同期
+- Runtime: Directional Light、頭部軸、頭部からキーライトへの環境遮蔽をDynamic Material Instanceへ同期
 
 シェーダーの主要部分はマテリアル内のカスタムHLSLで評価し、Default Litの標準シャドウと
 組み合わせます。独自Deferred Shading ModelやEngine forkは不要です。
@@ -72,6 +73,12 @@ Instanceやテクスチャ参照は上書きされません。元のVRM/Skeletal
 Body / Skin / Face / Hair / EyeはDefault Litの実シャドウを受けます。一方でライティング
 法線をキーライト方向へ固定し、通常の丸い3D陰影を抑えています。Sky Light、Virtual
 Shadow Map、Contact Shadowの結果は`NPR_ShadowReceiveStrength`でNPRフィルと混合します。
+顔はDefault Lit側を主成分にして実際のシーン影を受けます。生成メッシュでは顔・目・眉・口・
+前髪セクションを影のキャスターから外し、鼻や顔パーツが顔面へ落とす局所的な自己投影を防ぎます。
+額に線状の疑似影も追加しません。顔は外部オブジェクトの影を引き続き受け、HairBackとBodyの
+実シャドウも維持します。
+頭部からキーライトへ4本の遮蔽トレースを行い、日陰では顔全体の方向ライトを抑えます。
+顔の向きだけで日向扱いにはならず、アンビエントフィルによる白浮きも抑えます。
 Body / Hairの方向ランプ、Face SDF影、方向スペキュラは初期値0です。必要な場合だけ
 Material Instance側で明示的に有効化します。
 
@@ -80,7 +87,9 @@ Material Instance側で明示的に有効化します。
 前髪で隠れた箇所だけを深度差から検出します。正面から側面に移ると自動で消えるため、目や眉が
 後頭部・壁・遠いオブジェクト越しに表示されることはありません。
 
-サンプルの実シャドウ混合率はBody 0.68、Skin 0.60、Face 0.56、Hair 0.66、Eye 0.48です。
+サンプルの実シャドウ混合率はBody 0.68、Skin 0.60、Face 0.50、Hair 0.66、Eye 0.48です。
+Faceは`NPR_AmbientFillStrength = 0.36`を使用します。
+`NPR_FaceShadowColor`は暖色の重なりで肌が茶色くならないよう、低彩度の寒色影を使用します。
 
 ## 主なファイル
 

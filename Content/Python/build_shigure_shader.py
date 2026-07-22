@@ -385,11 +385,14 @@ def create_face_master(asset_tools):
     inputs["UseFaceSDF"] = scalar_parameter(
         material, "NPR_UseFaceSDF", 0.0, (0.0, 1.0), -430, 560, "05 Face", 0
     )
+    inputs["EnvironmentVisibility"] = scalar_parameter(
+        material, "NPR_EnvironmentVisibility", 1.0, (0.0, 1.0), -430, 710, "03 Lighting", 12
+    )
     inputs["ColorDensity"] = scalar_parameter(
         material, "NPR_ColorDensity", 0.24, (0.0, 1.0), -100, 640, "04 Surface", 3
     )
     inputs["ShadowColor"] = rgb_parameter(
-        material, "NPR_FaceShadowColor", (0.92, 0.78, 0.73, 1.0), -430, -700, "05 Face", 1
+        material, "NPR_FaceShadowColor", (0.80, 0.82, 0.86, 1.0), -430, -700, "05 Face", 1
     )
     inputs["ShadowSoftness"] = scalar_parameter(
         material, "NPR_FaceShadowSoftness", 0.180, (0.001, 0.25), -430, -540, "05 Face", 2
@@ -399,9 +402,6 @@ def create_face_master(asset_tools):
     )
     inputs["SSSWidth"] = scalar_parameter(
         material, "NPR_FaceSSSWidth", 0.060, (0.005, 0.30), -430, -200, "05 Face", 4
-    )
-    inputs["HairShadowStrength"] = scalar_parameter(
-        material, "NPR_HairShadowStrength", 0.0, (0.0, 1.0), -430, -40, "05 Face", 5
     )
     inputs["RimColor"] = rgb_parameter(
         material, "NPR_RimColor", (0.28, 0.38, 0.55, 1.0), -100, 180, "04 Surface", 0
@@ -415,8 +415,8 @@ def create_face_master(asset_tools):
 
     input_names = [
         "BaseColor", "FaceUV", "NormalWS", "ViewDirectionWS", "LightDirectionWS",
-        "HeadForwardWS", "HeadRightWS", "HeadUpWS", "FaceSDF", "UseFaceSDF", "ColorDensity",
-        "ShadowColor", "ShadowSoftness", "SSSColor", "SSSWidth", "HairShadowStrength",
+        "HeadForwardWS", "HeadRightWS", "HeadUpWS", "EnvironmentVisibility", "FaceSDF", "UseFaceSDF", "ColorDensity",
+        "ShadowColor", "ShadowSoftness", "SSSColor", "SSSWidth",
         "RimColor", "RimStrength", "Saturation", "Emission",
     ]
     custom = make_custom(
@@ -424,13 +424,15 @@ def create_face_master(asset_tools):
         "Face SDF / head-space lighting",
         input_names,
         "return ShigureShaderFace(BaseColor, FaceUV, NormalWS, ViewDirectionWS, LightDirectionWS, "
-        "HeadForwardWS, HeadRightWS, HeadUpWS, FaceSDF, FaceSDFSampler, UseFaceSDF, ColorDensity, "
-        "ShadowColor, ShadowSoftness, SSSColor, SSSWidth, HairShadowStrength, RimColor, "
+        "HeadForwardWS, HeadRightWS, HeadUpWS, EnvironmentVisibility, FaceSDF, FaceSDFSampler, UseFaceSDF, ColorDensity, "
+        "ShadowColor, ShadowSoftness, SSSColor, SSSWidth, RimColor, "
         "RimStrength, Saturation, Emission);",
     )
     for input_name in input_names:
         connect(inputs[input_name], "", custom, input_name)
-    finish_material(material, custom, 0.56)
+    # Most face brightness now comes from Default Lit so real scene shadow can
+    # darken it. Front-hair sections stop casting below to keep the forehead clean.
+    finish_material(material, custom, 0.50, 0.36)
     return material
 
 
@@ -731,6 +733,42 @@ def classify_material(material_name):
     return "body"
 
 
+def disable_local_face_shadow_casting(skeletal_mesh):
+    """Keep external shadow receiving while removing face-detail and front-hair self projection."""
+    subsystem = unreal.get_editor_subsystem(unreal.SkeletalMeshEditorSubsystem)
+    materials = list(skeletal_mesh.get_editor_property("materials"))
+    front_hair_sections = 0
+    face_detail_sections = 0
+    lod_count = subsystem.get_lod_count(skeletal_mesh)
+    for lod_index in range(lod_count):
+        section_count = subsystem.get_num_sections(skeletal_mesh, lod_index)
+        for section_index in range(section_count):
+            material_index = subsystem.get_lod_material_slot(skeletal_mesh, lod_index, section_index)
+            if material_index < 0 or material_index >= len(materials):
+                continue
+            slot = materials[material_index]
+            material = slot.get_editor_property("material_interface")
+            search_name = str(slot.get_editor_property("material_slot_name"))
+            if material:
+                search_name += f" {material.get_name()}"
+            lowered = search_name.lower()
+            is_front_hair = "hair" in lowered and "hairback" not in lowered
+            is_face_detail = "_face_00_skin" in lowered or any(
+                token in lowered for token in ("eye", "brow", "mouth", "eyeline")
+            )
+            if is_front_hair or is_face_detail:
+                if not subsystem.set_section_cast_shadow(skeletal_mesh, lod_index, section_index, False):
+                    raise RuntimeError(
+                        f"Could not disable local face shadow for LOD {lod_index} section {section_index}"
+                    )
+                front_hair_sections += 1 if is_front_hair else 0
+                face_detail_sections += 1 if is_face_detail else 0
+    log(
+        f"Disabled local facial shadow casting on {face_detail_sections} face/detail section(s) "
+        f"and {front_hair_sections} front-hair section(s)"
+    )
+
+
 def create_instances(masters, source_mesh):
     source_materials = list(source_mesh.get_editor_property("materials"))
     source_to_target = {}
@@ -808,7 +846,7 @@ def create_instances(masters, source_mesh):
             )
         elif category == "face":
             unreal.MaterialEditingLibrary.set_material_instance_vector_parameter_value(
-                target_material, "NPR_FaceShadowColor", unreal.LinearColor(0.92, 0.78, 0.73, 1.0)
+                target_material, "NPR_FaceShadowColor", unreal.LinearColor(0.80, 0.82, 0.86, 1.0)
             )
         elif category == "body":
             lowered = source_name.lower()
@@ -842,6 +880,7 @@ def create_character_mesh(source_to_target):
             slot.set_editor_property("material_interface", target_material)
             assigned += 1
     target_mesh.set_editor_property("materials", slots)
+    disable_local_face_shadow_casting(target_mesh)
     unreal.EditorAssetLibrary.save_loaded_asset(target_mesh, False)
     log(f"Created character mesh with {assigned}/{len(slots)} NPR slots")
     return target_mesh

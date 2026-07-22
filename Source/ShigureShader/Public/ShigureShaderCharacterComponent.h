@@ -42,6 +42,19 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting", meta=(ClampMin="0.0", ClampMax="1.0"))
 	float WarmCoolBlend = 0.62f;
 
+	/** Trace from the head toward the key light so the flat face still respects world occlusion. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting")
+	bool bTraceEnvironmentVisibility = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting", meta=(ClampMin="100.0", UIMin="1000.0", UIMax="500000.0"))
+	float EnvironmentTraceDistance = 200000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting", meta=(ClampMin="0.0", UIMin="0.0", UIMax="30.0"))
+	float EnvironmentTraceRadius = 8.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting", meta=(ClampMin="0.0", UIMin="0.0", UIMax="30.0"))
+	float EnvironmentVisibilityInterpSpeed = 10.0f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face")
 	FVector HeadForwardLocal = FVector(0.0, -1.0, 0.0);
 
@@ -106,4 +119,6 @@ private:
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UMaterialInterface>> FaceFeatureOverlaySourceMaterials;
+
+	float SmoothedEnvironmentVisibility = 1.0f;
 };

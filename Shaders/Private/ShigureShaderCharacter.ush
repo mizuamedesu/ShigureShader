@@ -169,6 +169,7 @@ float3 ShigureShaderFace(
 	float3 HeadForwardWS,
 	float3 HeadRightWS,
 	float3 HeadUpWS,
+	float EnvironmentVisibility,
 	Texture2D FaceSDF,
 	SamplerState FaceSDFSampler,
 	float UseFaceSDF,
@@ -177,7 +178,6 @@ float3 ShigureShaderFace(
 	float ShadowSoftness,
 	float3 SSSColor,
 	float SSSWidth,
-	float HairShadowStrength,
 	float3 RimColor,
 	float RimStrength,
 	float Saturation,
@@ -208,20 +208,24 @@ float3 ShigureShaderFace(
 	// must not introduce Lambert-like cheek or nose volume here; only the
 	// head-space SDF boundary and Unreal's real occlusion shadows are retained.
 	const float FaceLit = smoothstep(-SafeSoftness, SafeSoftness, SignedBoundary);
+	const float SceneVisibility = saturate(EnvironmentVisibility);
+	const float VisibleFaceLit = FaceLit * SceneVisibility;
 
 	const float3 DenseBaseColor = NPRApplyColorDensity(BaseColor, ColorDensity);
-	float3 Color = DenseBaseColor * lerp(ShadowColor, float3(1.0f, 1.0f, 1.0f), FaceLit);
+	float3 Color = DenseBaseColor * lerp(ShadowColor, float3(1.0f, 1.0f, 1.0f), VisibleFaceLit);
 	const float BoundaryGlow = exp2(-abs(SignedBoundary) / max(SSSWidth, 0.005f) * 5.0f);
-	Color += DenseBaseColor * SSSColor * BoundaryGlow * (1.0f - FaceLit) * 0.12f;
-
-	// Optional soft fringe mask. Zero by default because VRM face UV layouts
-	// vary; artists can enable it per character after checking the UVs.
-	const float FringeMask = smoothstep(0.72f, 0.96f, FaceUV.y) * (1.0f - FaceLit);
-	Color *= 1.0f - FringeMask * saturate(HairShadowStrength);
+	Color += DenseBaseColor * SSSColor * BoundaryGlow * (1.0f - VisibleFaceLit) * SceneVisibility * 0.12f;
 
 	const float NdotV = saturate(dot(N, V));
 	const float Rim = smoothstep(0.80f, 0.94f, 1.0f - NdotV);
 	Color += RimColor * Rim * RimStrength;
+	// Runtime world-occlusion is independent from head orientation.  The
+	// cool-neutral floor counterbalances the deliberately warm face-shadow tint.
+	const float3 EnvironmentExposure = lerp(
+		float3(0.60f, 0.70f, 0.80f),
+		float3(1.0f, 1.0f, 1.0f),
+		SceneVisibility);
+	Color *= EnvironmentExposure;
 	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
 	return max(NPRApplyOutputGrade(Color) + Emission, float3(0.0f, 0.0f, 0.0f));
 }

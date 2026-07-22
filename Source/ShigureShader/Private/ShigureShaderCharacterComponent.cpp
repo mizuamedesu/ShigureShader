@@ -1,5 +1,6 @@
 #include "ShigureShaderCharacterComponent.h"
 
+#include "CollisionQueryParams.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/LightComponent.h"
 #include "Engine/DirectionalLight.h"
@@ -18,6 +19,7 @@ namespace ShigureShader
 	static const FName HeadRightParameter(TEXT("NPR_HeadRightWS"));
 	static const FName HeadUpParameter(TEXT("NPR_HeadUpWS"));
 	static const FName WarmCoolParameter(TEXT("NPR_WarmCoolBlend"));
+	static const FName EnvironmentVisibilityParameter(TEXT("NPR_EnvironmentVisibility"));
 	static const FName OutlineWidthParameter(TEXT("NPR_OutlineWidth"));
 	static const FName OutlineColorParameter(TEXT("NPR_OutlineColor"));
 	static const FName OutlineEnabledParameter(TEXT("NPR_OutlineEnabled"));
@@ -495,6 +497,50 @@ void UShigureShaderCharacterComponent::RefreshLighting()
 	const FVector HeadForward = HeadTransform.TransformVectorNoScale(HeadForwardLocal).GetSafeNormal();
 	const FVector HeadRight = HeadTransform.TransformVectorNoScale(HeadRightLocal).GetSafeNormal();
 	const FVector HeadUp = HeadTransform.TransformVectorNoScale(HeadUpLocal).GetSafeNormal();
+	UWorld* World = GetWorld();
+
+	float TargetEnvironmentVisibility = 1.0f;
+	if (bTraceEnvironmentVisibility && IsValid(KeyLight) && IsValid(World))
+	{
+		const FVector TraceOrigin = TargetMesh->DoesSocketExist(HeadSocketName)
+			? TargetMesh->GetSocketLocation(HeadSocketName)
+			: TargetMesh->Bounds.Origin;
+		const float TraceRadius = FMath::Max(EnvironmentTraceRadius, 0.0f);
+		const FVector TraceOffsets[] =
+		{
+			FVector::ZeroVector,
+			HeadRight * TraceRadius,
+			-HeadRight * TraceRadius,
+			HeadUp * TraceRadius,
+		};
+
+		FCollisionQueryParams QueryParams;
+		QueryParams.bTraceComplex = false;
+		QueryParams.AddIgnoredActor(GetOwner());
+
+		float VisibleSamples = 0.0f;
+		for (const FVector& TraceOffset : TraceOffsets)
+		{
+			const FVector TraceStart = TraceOrigin + TraceOffset + LightDirection * 2.0f;
+			const FVector TraceEnd = TraceStart + LightDirection * FMath::Max(EnvironmentTraceDistance, 100.0f);
+			const bool bBlocked = World->LineTraceTestByChannel(
+				TraceStart,
+				TraceEnd,
+				ECC_Visibility,
+				QueryParams);
+			VisibleSamples += bBlocked ? 0.0f : 1.0f;
+		}
+		TargetEnvironmentVisibility = VisibleSamples / UE_ARRAY_COUNT(TraceOffsets);
+	}
+
+	const float VisibilityDeltaTime = IsValid(World)
+		? FMath::Clamp(World->GetDeltaSeconds(), 1.0f / 240.0f, 1.0f / 15.0f)
+		: 1.0f / 60.0f;
+	SmoothedEnvironmentVisibility = FMath::FInterpTo(
+		SmoothedEnvironmentVisibility,
+		TargetEnvironmentVisibility,
+		VisibilityDeltaTime,
+		FMath::Max(EnvironmentVisibilityInterpSpeed, 0.0f));
 
 	for (UMaterialInstanceDynamic* DynamicMaterial : DynamicMaterials)
 	{
@@ -508,6 +554,9 @@ void UShigureShaderCharacterComponent::RefreshLighting()
 		DynamicMaterial->SetVectorParameterValue(ShigureShader::HeadRightParameter, FLinearColor(HeadRight.X, HeadRight.Y, HeadRight.Z, 0.0f));
 		DynamicMaterial->SetVectorParameterValue(ShigureShader::HeadUpParameter, FLinearColor(HeadUp.X, HeadUp.Y, HeadUp.Z, 0.0f));
 		DynamicMaterial->SetScalarParameterValue(ShigureShader::WarmCoolParameter, WarmCoolBlend);
+		DynamicMaterial->SetScalarParameterValue(
+			ShigureShader::EnvironmentVisibilityParameter,
+			SmoothedEnvironmentVisibility);
 	}
 
 	if (IsValid(OutlineMesh))
