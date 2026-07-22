@@ -7,8 +7,10 @@ UE 5.5向けのキャラクターNPRプラグインです。Unreal Engine本体�
 
 - Body / Skin: 暖色・寒色の2本のライティングランプ、広く柔らかいマット影、AO、抑制したスペキュラ、リム
 - Face: 頭部座標で左右反転するFace SDF方式（SDF未指定時は解析的な代替陰影）
+- Face: 頬・鼻・顎に頂点法線由来の球体的な明暗を入れず、頭部座標のSDFと実遮蔽影だけを使用
 - Hair: 接線方向の二重異方性ハイライト
 - Eye: 低コントラスト陰影と小さな角膜ハイライト
+- Face Overlay: 目・虹彩・ハイライト・アイライン・眉だけを前髪越しに薄く表示（口・肌は対象外）
 - Outline: Leader Poseで追従する第2スキンメッシュの反転ハル
 - Runtime: Directional Lightと頭部軸をDynamic Material Instanceへ同期
 
@@ -39,9 +41,18 @@ UE 5.5向けのキャラクターNPRプラグインです。Unreal Engine本体�
 生成先は次の2箇所です。
 
 - プラグイン共通アセット: `/ShigureShader/Materials`, `/ShigureShader/Textures`
-- キャラクター固有アセット: `/Game/ShigureShaderPreview`
+- キャラクター固有アセット: `/Game/ShigureShaderGenerated/<Skeletal Mesh名>`
 
-元のVRM/Skeletal Meshは変更しません。モデルデータはプラグインや配布ZIPへ含めません。
+モデルごとに生成先を分離するため、別のVRMを処理しても既存キャラクターのMaterial
+Instanceやテクスチャ参照は上書きされません。元のVRM/Skeletal Meshは変更しません。
+モデルデータはプラグインや配布ZIPへ含めません。
+
+配置済みActorも生成メッシュへ置き換える場合だけ、次を追加します。
+
+`SHIGURE_UPDATE_PLACED_ACTORS=1`
+
+デフォルトではレベルを変更しません。プラグイン共通のマスター材を再生成する必要がある
+場合だけ `SHIGURE_REBUILD_PLUGIN_ASSETS=1` を指定します。
 
 ## テクスチャ規約
 
@@ -49,6 +60,8 @@ UE 5.5向けのキャラクターNPRプラグインです。Unreal Engine本体�
 - `NPR_ControlMap.G`: AO
 - `NPR_MatteShadowStrength`: 影側の拡散密度とスペキュラ抑制量
 - `NPR_ShadowReceiveStrength`: Unreal標準の実シャドウを受ける割合
+- `NPR_AmbientFillStrength`: 実シャドウ内に残す非ライティング色の量
+- `NPR_ColorDensity`: 元テクスチャの中間色を締めて白浮きを抑える量
 - `NPR_WarmRamp` / `NPR_CoolRamp`: 横方向が明暗、縦方向が材質行
 - `NPR_FaceSDF.A`: 顔の陰影境界。使用時は `NPR_UseFaceSDF = 1`
 
@@ -61,6 +74,11 @@ Body / Skin / Face / Hair / EyeはDefault Litの実シャドウを受けます�
 Shadow Map、Contact Shadowの結果は`NPR_ShadowReceiveStrength`でNPRフィルと混合します。
 Body / Hairの方向ランプ、Face SDF影、方向スペキュラは初期値0です。必要な場合だけ
 Material Instance側で明示的に有効化します。
+
+`Shigure Shader Character`の`Face Feature Overlay`はデフォルトで有効です。前髪越しの
+濃さは`Face Feature Overlay Opacity`で調整できます。通常の目には重ねず、顔のすぐ手前にある
+前髪で隠れた箇所だけを深度差から検出します。正面から側面に移ると自動で消えるため、目や眉が
+後頭部・壁・遠いオブジェクト越しに表示されることはありません。
 
 サンプルの実シャドウ混合率はBody 0.68、Skin 0.60、Face 0.56、Hair 0.66、Eye 0.48です。
 

@@ -1,8 +1,9 @@
 """Build ShigureShader materials and apply them to a project-local VRM.
 
 Run with UnrealEditor-Cmd -ExecutePythonScript=<this file>.  The script only
-creates plugin content under /ShigureShader and generated character content
-under /Game/ShigureShaderPreview. Source VRM assets and engine files are never edited.
+creates plugin content under /ShigureShader and per-character generated content
+under /Game/ShigureShaderGenerated/<mesh name>. Source VRM assets and engine files
+are never edited.
 
 Set SHIGURE_SOURCE_MESH_ASSET to the source Skeletal Mesh asset path. The source
 model path is intentionally not stored in this distributable plugin.
@@ -17,14 +18,17 @@ import unreal
 PLUGIN_ROOT = "/ShigureShader"
 PLUGIN_MATERIAL_PATH = f"{PLUGIN_ROOT}/Materials"
 PLUGIN_TEXTURE_PATH = f"{PLUGIN_ROOT}/Textures"
-PROJECT_ROOT = "/Game/ShigureShaderPreview"
-INSTANCE_PATH = f"{PROJECT_ROOT}/Materials/Instances"
-CHARACTER_PATH = f"{PROJECT_ROOT}/Character"
-
 SOURCE_MESH_ASSET = os.environ.get("SHIGURE_SOURCE_MESH_ASSET", "").strip()
 SOURCE_MESH_NAME = SOURCE_MESH_ASSET.rsplit("/", 1)[-1] if SOURCE_MESH_ASSET else "SK_VRM"
+SOURCE_MESH_KEY = re.sub(r"[^A-Za-z0-9_]+", "_", SOURCE_MESH_NAME)
+PROJECT_ROOT = "/Game/ShigureShaderGenerated"
+MODEL_ROOT = f"{PROJECT_ROOT}/{SOURCE_MESH_KEY}"
+INSTANCE_PATH = f"{MODEL_ROOT}/Materials/Instances"
+CHARACTER_PATH = f"{MODEL_ROOT}/Character"
 TARGET_MESH_ASSET = f"{CHARACTER_PATH}/{SOURCE_MESH_NAME}_Shigure"
 PREVIEW_MAP = "/Game/ThirdPerson/Maps/ThirdPersonMap"
+UPDATE_PLACED_ACTORS = os.environ.get("SHIGURE_UPDATE_PLACED_ACTORS", "0").strip() == "1"
+REBUILD_PLUGIN_ASSETS = os.environ.get("SHIGURE_REBUILD_PLUGIN_ASSETS", "0").strip() == "1"
 
 WARM_RAMP_ASSET = f"{PLUGIN_TEXTURE_PATH}/NPR_Ramp_Warm"
 COOL_RAMP_ASSET = f"{PLUGIN_TEXTURE_PATH}/NPR_Ramp_Cool"
@@ -36,6 +40,17 @@ SHADER_INCLUDE = "/Plugin/ShigureShader/Private/ShigureShaderCharacter.ush"
 
 def log(message):
     unreal.log(f"[ShigureShader] {message}")
+
+
+def clear_generated_directory(directory):
+    """Delete generated assets without relying on UE 5.5 removing the folder itself."""
+    if not unreal.EditorAssetLibrary.does_directory_exist(directory):
+        unreal.EditorAssetLibrary.make_directory(directory)
+        return
+    for asset_path in unreal.EditorAssetLibrary.list_assets(directory, True, False):
+        if not unreal.EditorAssetLibrary.delete_asset(asset_path):
+            raise RuntimeError(f"Could not delete generated asset {asset_path}")
+    unreal.EditorAssetLibrary.make_directory(directory)
 
 
 def set_prop(obj, name, value):
@@ -132,7 +147,7 @@ def scalar_parameter(material, name, value, limits, x, y, group, priority=0):
     return result
 
 
-def make_custom(material, title, input_names, code, x=100, y=-250):
+def make_custom(material, title, input_names, code, x=100, y=-250, output_type=None):
     custom = create_expression(material, unreal.MaterialExpressionCustom, x, y)
     inputs = []
     for input_name in input_names:
@@ -140,7 +155,11 @@ def make_custom(material, title, input_names, code, x=100, y=-250):
         custom_input.set_editor_property("input_name", input_name)
         inputs.append(custom_input)
     set_prop(custom, "inputs", inputs)
-    set_prop(custom, "output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+    set_prop(
+        custom,
+        "output_type",
+        output_type or unreal.CustomMaterialOutputType.CMOT_FLOAT3,
+    )
     set_prop(custom, "description", title)
     set_prop(custom, "include_file_paths", [SHADER_INCLUDE])
     set_prop(custom, "code", code)
@@ -238,7 +257,7 @@ def add_ramp_inputs(material, defaults):
     }
 
 
-def finish_material(material, custom, shadow_receive_strength):
+def finish_material(material, custom, shadow_receive_strength, ambient_fill_strength=0.45):
     receive = scalar_parameter(
         material,
         "NPR_ShadowReceiveStrength",
@@ -249,9 +268,20 @@ def finish_material(material, custom, shadow_receive_strength):
         "03 Lighting",
         10,
     )
+    ambient_fill = scalar_parameter(
+        material,
+        "NPR_AmbientFillStrength",
+        ambient_fill_strength,
+        (0.0, 1.0),
+        650,
+        140,
+        "03 Lighting",
+        11,
+    )
     fill = one_minus(material, receive, 650, 40)
+    weighted_fill = multiply(material, fill, "", ambient_fill, "", 870, 60)
     lit_color = multiply(material, custom, "", receive, "", 880, -180)
-    unlit_fill = multiply(material, custom, "", fill, "", 880, 80)
+    unlit_fill = multiply(material, custom, "", weighted_fill, "", 1100, 80)
     roughness = constant(material, 1.0, 880, 260)
     zero_specular = constant(material, 0.0, 880, 360)
     zero_metallic = constant(material, 0.0, 880, 460)
@@ -294,6 +324,7 @@ def create_body_master(asset_tools, asset_name, defaults):
         ("SpecularStrength", "NPR_SpecularStrength", defaults["specular"], (0.0, 1.0)),
         ("Metallic", "NPR_Metallic", defaults["metallic"], (0.0, 1.0)),
         ("AOIntensity", "NPR_AOIntensity", defaults["ao"], (0.0, 1.0)),
+        ("ColorDensity", "NPR_ColorDensity", defaults["color_density"], (0.0, 1.0)),
         ("RimStrength", "NPR_RimStrength", defaults["rim"], (0.0, 1.0)),
         ("Saturation", "NPR_Saturation", defaults["saturation"], (0.0, 2.0)),
     ]
@@ -316,7 +347,7 @@ def create_body_master(asset_tools, asset_name, defaults):
         "BaseColor", "NormalWS", "ViewDirectionWS", "LightDirectionWS", "ControlMap",
         "WarmRamp", "CoolRamp", "WarmCoolBlend", "RampRow", "ShadowEdge",
         "ShadowSoftness", "ShadowStrength", "ToonStrength", "MatteShadowStrength", "Roughness", "SpecularStrength", "Metallic",
-        "AOIntensity", "RimColor", "RimStrength", "Saturation", "Emission",
+        "AOIntensity", "ColorDensity", "RimColor", "RimStrength", "Saturation", "Emission",
     ]
     custom = make_custom(
         material,
@@ -325,7 +356,7 @@ def create_body_master(asset_tools, asset_name, defaults):
         "return ShigureShaderBody(BaseColor, NormalWS, ViewDirectionWS, LightDirectionWS, ControlMap, "
         "WarmRamp, WarmRampSampler, CoolRamp, CoolRampSampler, WarmCoolBlend, RampRow, "
         "ShadowEdge, ShadowSoftness, ShadowStrength, ToonStrength, MatteShadowStrength, Roughness, SpecularStrength, Metallic, "
-        "AOIntensity, RimColor, RimStrength, Saturation, Emission);",
+        "AOIntensity, ColorDensity, RimColor, RimStrength, Saturation, Emission);",
     )
     for name in input_names:
         connect(inputs[name], "", custom, name)
@@ -354,11 +385,14 @@ def create_face_master(asset_tools):
     inputs["UseFaceSDF"] = scalar_parameter(
         material, "NPR_UseFaceSDF", 0.0, (0.0, 1.0), -430, 560, "05 Face", 0
     )
+    inputs["ColorDensity"] = scalar_parameter(
+        material, "NPR_ColorDensity", 0.24, (0.0, 1.0), -100, 640, "04 Surface", 3
+    )
     inputs["ShadowColor"] = rgb_parameter(
-        material, "NPR_FaceShadowColor", (1.0, 1.0, 1.0, 1.0), -430, -700, "05 Face", 1
+        material, "NPR_FaceShadowColor", (0.92, 0.78, 0.73, 1.0), -430, -700, "05 Face", 1
     )
     inputs["ShadowSoftness"] = scalar_parameter(
-        material, "NPR_FaceShadowSoftness", 0.120, (0.001, 0.25), -430, -540, "05 Face", 2
+        material, "NPR_FaceShadowSoftness", 0.180, (0.001, 0.25), -430, -540, "05 Face", 2
     )
     inputs["SSSColor"] = rgb_parameter(
         material, "NPR_FaceSSSColor", (0.0, 0.0, 0.0, 1.0), -430, -370, "05 Face", 3
@@ -381,7 +415,7 @@ def create_face_master(asset_tools):
 
     input_names = [
         "BaseColor", "FaceUV", "NormalWS", "ViewDirectionWS", "LightDirectionWS",
-        "HeadForwardWS", "HeadRightWS", "HeadUpWS", "FaceSDF", "UseFaceSDF",
+        "HeadForwardWS", "HeadRightWS", "HeadUpWS", "FaceSDF", "UseFaceSDF", "ColorDensity",
         "ShadowColor", "ShadowSoftness", "SSSColor", "SSSWidth", "HairShadowStrength",
         "RimColor", "RimStrength", "Saturation", "Emission",
     ]
@@ -390,7 +424,7 @@ def create_face_master(asset_tools):
         "Face SDF / head-space lighting",
         input_names,
         "return ShigureShaderFace(BaseColor, FaceUV, NormalWS, ViewDirectionWS, LightDirectionWS, "
-        "HeadForwardWS, HeadRightWS, HeadUpWS, FaceSDF, FaceSDFSampler, UseFaceSDF, "
+        "HeadForwardWS, HeadRightWS, HeadUpWS, FaceSDF, FaceSDFSampler, UseFaceSDF, ColorDensity, "
         "ShadowColor, ShadowSoftness, SSSColor, SSSWidth, HairShadowStrength, RimColor, "
         "RimStrength, Saturation, Emission);",
     )
@@ -425,9 +459,10 @@ def create_hair_master(asset_tools):
     scalar_specs = [
         ("ShadowEdge", "NPR_ShadowEdge", 0.50, (0.0, 1.0)),
         ("ShadowSoftness", "NPR_ShadowSoftness", 0.100, (0.001, 0.25)),
-        ("ShadowStrength", "NPR_ShadowStrength", 0.0, (0.0, 1.0)),
-        ("ToonStrength", "NPR_ToonStrength", 0.0, (0.0, 1.0)),
-        ("MatteShadowStrength", "NPR_MatteShadowStrength", 0.0, (0.0, 1.0)),
+        ("ShadowStrength", "NPR_ShadowStrength", 0.34, (0.0, 1.0)),
+        ("ToonStrength", "NPR_ToonStrength", 0.05, (0.0, 1.0)),
+        ("MatteShadowStrength", "NPR_MatteShadowStrength", 0.36, (0.0, 1.0)),
+        ("ColorDensity", "NPR_ColorDensity", 0.34, (0.0, 1.0)),
         ("PrimarySpecularStrength", "NPR_HairPrimarySpecular", 0.0, (0.0, 1.0)),
         ("SecondarySpecularStrength", "NPR_HairSecondarySpecular", 0.0, (0.0, 1.0)),
         ("SpecularShift", "NPR_HairSpecularShift", 0.18, (-1.0, 1.0)),
@@ -451,7 +486,7 @@ def create_hair_master(asset_tools):
     input_names = [
         "BaseColor", "NormalWS", "TangentWS", "ViewDirectionWS", "LightDirectionWS", "ControlMap",
         "WarmRamp", "CoolRamp", "WarmCoolBlend", "RampRow", "ShadowEdge", "ShadowSoftness",
-        "ShadowStrength", "ToonStrength", "MatteShadowStrength", "PrimarySpecularStrength", "SecondarySpecularStrength", "SpecularShift",
+        "ShadowStrength", "ToonStrength", "MatteShadowStrength", "ColorDensity", "PrimarySpecularStrength", "SecondarySpecularStrength", "SpecularShift",
         "PrimarySpecularColor", "SecondarySpecularColor", "RimColor", "RimStrength", "Saturation", "Emission",
     ]
     custom = make_custom(
@@ -460,7 +495,7 @@ def create_hair_master(asset_tools):
         input_names,
         "return ShigureShaderHair(BaseColor, NormalWS, TangentWS, ViewDirectionWS, LightDirectionWS, "
         "ControlMap, WarmRamp, WarmRampSampler, CoolRamp, CoolRampSampler, WarmCoolBlend, RampRow, "
-        "ShadowEdge, ShadowSoftness, ShadowStrength, ToonStrength, MatteShadowStrength, PrimarySpecularStrength, SecondarySpecularStrength, "
+        "ShadowEdge, ShadowSoftness, ShadowStrength, ToonStrength, MatteShadowStrength, ColorDensity, PrimarySpecularStrength, SecondarySpecularStrength, "
         "SpecularShift, PrimarySpecularColor, SecondarySpecularColor, RimColor, RimStrength, Saturation, Emission);",
     )
     for input_name in input_names:
@@ -477,24 +512,114 @@ def create_eye_master(asset_tools):
     configure_character_material(material)
     inputs = make_common_inputs(material)
     inputs["ShadowStrength"] = scalar_parameter(
-        material, "NPR_EyeShadowStrength", 0.0, (0.0, 1.0), -420, -500, "05 Eye", 0
+        material, "NPR_EyeShadowStrength", 0.08, (0.0, 1.0), -420, -500, "05 Eye", 0
+    )
+    inputs["ColorDensity"] = scalar_parameter(
+        material, "NPR_ColorDensity", 0.12, (0.0, 1.0), -420, -180, "05 Eye", 2
     )
     inputs["Saturation"] = scalar_parameter(
         material, "NPR_Saturation", 1.05, (0.0, 2.0), -420, -340, "05 Eye", 1
     )
     input_names = [
-        "BaseColor", "NormalWS", "ViewDirectionWS", "LightDirectionWS", "ShadowStrength", "Saturation", "Emission"
+        "BaseColor", "NormalWS", "ViewDirectionWS", "LightDirectionWS", "ColorDensity", "ShadowStrength", "Saturation", "Emission"
     ]
     custom = make_custom(
         material,
         "Eye and face-detail lighting",
         input_names,
-        "return ShigureShaderEye(BaseColor, NormalWS, ViewDirectionWS, LightDirectionWS, "
+        "return ShigureShaderEye(BaseColor, NormalWS, ViewDirectionWS, LightDirectionWS, ColorDensity, "
         "ShadowStrength, Saturation, Emission);",
     )
     for input_name in input_names:
         connect(inputs[input_name], "", custom, input_name)
     finish_material(material, custom, 0.48)
+    return material
+
+
+def create_face_feature_overlay_master(asset_tools):
+    name = "M_NPR_FaceFeatureOverlay"
+    material = asset_tools.create_asset(name, PLUGIN_MATERIAL_PATH, unreal.Material, unreal.MaterialFactoryNew())
+    if not material:
+        raise RuntimeError(f"Could not create {name}")
+
+    set_prop(material, "material_domain", unreal.MaterialDomain.MD_SURFACE)
+    set_prop(material, "blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
+    set_prop(material, "shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    set_prop(material, "two_sided", True)
+    set_prop(material, "disable_depth_test", True)
+    set_prop(material, "used_with_skeletal_mesh", True)
+
+    base_texture = texture_parameter(
+        material, "mtoon_tex_MainTex", WHITE_TEXTURE,
+        unreal.MaterialSamplerType.SAMPLERTYPE_COLOR, -1350, -420, 0
+    )
+    emission_texture = texture_parameter(
+        material, "mtoon_tex_EmissionMap", BLACK_TEXTURE,
+        unreal.MaterialSamplerType.SAMPLERTYPE_COLOR, -1350, 120, 1
+    )
+    base_tint = rgb_parameter(
+        material, "mtoon_Color", (1.0, 1.0, 1.0, 1.0), -1350, -180, "01 VRM Textures", 2
+    )
+    emission_tint = rgb_parameter(
+        material, "mtoon_EmissionColor", (0.0, 0.0, 0.0, 1.0), -1350, 340, "01 VRM Textures", 3
+    )
+    base_color = multiply(material, base_texture, "RGB", base_tint, "", -940, -380)
+    emission = multiply(material, emission_texture, "RGB", emission_tint, "", -940, 160)
+    view_direction = create_expression(material, unreal.MaterialExpressionCameraVectorWS, -940, 360)
+    pixel_depth = create_expression(material, unreal.MaterialExpressionPixelDepth, -940, 680)
+    scene_depth = create_expression(material, unreal.MaterialExpressionSceneDepth, -940, 820)
+    head_forward = rgb_parameter(
+        material, "NPR_HeadForwardWS", (0.0, -1.0, 0.0, 0.0), -940, 520, "03 Lighting", 0
+    )
+    color_density = scalar_parameter(
+        material, "NPR_ColorDensity", 0.12, (0.0, 1.0), -610, -160, "04 Surface", 0
+    )
+    overlay_opacity = scalar_parameter(
+        material, "NPR_FaceFeatureOverlayOpacity", 0.68, (0.0, 1.0), -610, 480, "05 Face Overlay", 0
+    )
+
+    color_inputs = ["BaseColor", "ColorDensity", "Emission"]
+    color_custom = make_custom(
+        material,
+        "Face feature color over front hair",
+        color_inputs,
+        "return ShigureShaderFaceFeatureOverlayColor(BaseColor, ColorDensity, Emission);",
+        0,
+        -260,
+    )
+    for input_name, source in (
+        ("BaseColor", base_color),
+        ("ColorDensity", color_density),
+        ("Emission", emission),
+    ):
+        connect(source, "", color_custom, input_name)
+
+    opacity_inputs = [
+        "BaseAlpha", "ViewDirectionWS", "HeadForwardWS", "PixelDepth", "SceneDepth", "OverlayOpacity"
+    ]
+    opacity_custom = make_custom(
+        material,
+        "Front-facing eye and brow visibility",
+        opacity_inputs,
+        "return ShigureShaderFaceFeatureOverlayOpacity(BaseAlpha, ViewDirectionWS, HeadForwardWS, "
+        "PixelDepth, SceneDepth, OverlayOpacity);",
+        0,
+        180,
+        unreal.CustomMaterialOutputType.CMOT_FLOAT1,
+    )
+    connect(base_texture, "A", opacity_custom, "BaseAlpha")
+    connect(view_direction, "", opacity_custom, "ViewDirectionWS")
+    connect(head_forward, "", opacity_custom, "HeadForwardWS")
+    connect(pixel_depth, "", opacity_custom, "PixelDepth")
+    connect(scene_depth, "", opacity_custom, "SceneDepth")
+    connect(overlay_opacity, "", opacity_custom, "OverlayOpacity")
+
+    connect_property(color_custom, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    connect_property(opacity_custom, "", unreal.MaterialProperty.MP_OPACITY)
+    unreal.MaterialEditingLibrary.layout_material_expressions(material)
+    unreal.MaterialEditingLibrary.recompile_material(material)
+    unreal.EditorAssetLibrary.save_loaded_asset(material, False)
+    log(f"Created master material {material.get_path_name()}")
     return material
 
 
@@ -683,7 +808,7 @@ def create_instances(masters, source_mesh):
             )
         elif category == "face":
             unreal.MaterialEditingLibrary.set_material_instance_vector_parameter_value(
-                target_material, "NPR_FaceShadowColor", unreal.LinearColor(1.0, 1.0, 1.0, 1.0)
+                target_material, "NPR_FaceShadowColor", unreal.LinearColor(0.92, 0.78, 0.73, 1.0)
             )
         elif category == "body":
             lowered = source_name.lower()
@@ -728,15 +853,15 @@ def update_preview_level(target_mesh):
     unreal.EditorLoadingAndSavingUtils.load_map(PREVIEW_MAP)
     updated = 0
     accepted_meshes = {SOURCE_MESH_ASSET, TARGET_MESH_ASSET}
-    for actor in unreal.EditorLevelLibrary.get_all_level_actors():
+    actor_subsystem = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    for actor in actor_subsystem.get_all_level_actors():
         actor_updated = False
         existing = actor.get_components_by_class(unreal.ShigureShaderCharacterComponent)
         for component in actor.get_components_by_class(unreal.SkeletalMeshComponent):
             current = component.get_skeletal_mesh_asset()
             current_path = current.get_path_name().split(".")[0] if current else ""
             is_outline_component = "outline" in component.get_name().lower()
-            is_migrated_character = bool(existing) and not current and not is_outline_component
-            if (current and current_path in accepted_meshes) or is_migrated_character:
+            if not is_outline_component and current and current_path in accepted_meshes:
                 actor.modify()
                 component.modify()
                 component.set_skeletal_mesh(target_mesh)
@@ -766,50 +891,81 @@ def main():
             "Set SHIGURE_SOURCE_MESH_ASSET to a project-local Skeletal Mesh asset path."
         )
     asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
-    generated_directories = (
-        PLUGIN_MATERIAL_PATH,
-        PLUGIN_TEXTURE_PATH,
-        PROJECT_ROOT,
-    )
-    for generated_directory in generated_directories:
-        if unreal.EditorAssetLibrary.does_directory_exist(generated_directory):
-            if not unreal.EditorAssetLibrary.delete_directory(generated_directory):
-                raise RuntimeError(f"Could not rebuild {generated_directory}")
-    unreal.EditorAssetLibrary.make_directory(PLUGIN_MATERIAL_PATH)
-    unreal.EditorAssetLibrary.make_directory(PLUGIN_TEXTURE_PATH)
+    clear_generated_directory(MODEL_ROOT)
     unreal.EditorAssetLibrary.make_directory(INSTANCE_PATH)
     unreal.EditorAssetLibrary.make_directory(CHARACTER_PATH)
 
-    import_ramp(asset_tools, "NPR_Ramp_Warm.png")
-    import_ramp(asset_tools, "NPR_Ramp_Cool.png")
-
     body_defaults = {
         "warm_cool": 0.52, "ramp_row": 0.375, "shadow_edge": 0.50,
-        "shadow_softness": 0.140, "shadow_strength": 0.0, "toon_strength": 0.0, "matte_shadow": 0.0, "roughness": 0.88,
+        "shadow_softness": 0.140, "shadow_strength": 0.30, "toon_strength": 0.06, "matte_shadow": 0.42, "roughness": 0.88,
         "specular": 0.0, "metallic": 0.0, "ao": 0.44, "rim": 0.0,
-        "saturation": 1.04, "rim_color": (0.24, 0.42, 0.70, 1.0), "shadow_receive": 0.68,
+        "color_density": 0.32, "saturation": 1.04, "rim_color": (0.24, 0.42, 0.70, 1.0), "shadow_receive": 0.68,
     }
     skin_defaults = {
         "warm_cool": 0.68, "ramp_row": 0.125, "shadow_edge": 0.49,
-        "shadow_softness": 0.175, "shadow_strength": 0.0, "toon_strength": 0.0, "matte_shadow": 0.0, "roughness": 0.90,
+        "shadow_softness": 0.175, "shadow_strength": 0.18, "toon_strength": 0.04, "matte_shadow": 0.26, "roughness": 0.90,
         "specular": 0.0, "metallic": 0.0, "ao": 0.30, "rim": 0.0,
-        "saturation": 1.02, "rim_color": (0.34, 0.37, 0.48, 1.0), "shadow_receive": 0.60,
+        "color_density": 0.24, "saturation": 1.02, "rim_color": (0.34, 0.37, 0.48, 1.0), "shadow_receive": 0.60,
     }
-    masters = {
-        "body": create_body_master(asset_tools, "M_NPR_Body", body_defaults),
-        "skin": create_body_master(asset_tools, "M_NPR_Skin", skin_defaults),
-        "face": create_face_master(asset_tools),
-        "hair": create_hair_master(asset_tools),
-        "eye": create_eye_master(asset_tools),
-    }
-    create_outline_master(asset_tools)
+    required_plugin_assets = (
+        WARM_RAMP_ASSET,
+        COOL_RAMP_ASSET,
+        f"{PLUGIN_MATERIAL_PATH}/M_NPR_Body",
+        f"{PLUGIN_MATERIAL_PATH}/M_NPR_Skin",
+        f"{PLUGIN_MATERIAL_PATH}/M_NPR_Face",
+        f"{PLUGIN_MATERIAL_PATH}/M_NPR_Hair",
+        f"{PLUGIN_MATERIAL_PATH}/M_NPR_Eye",
+        f"{PLUGIN_MATERIAL_PATH}/M_NPR_FaceFeatureOverlay",
+        f"{PLUGIN_MATERIAL_PATH}/M_NPR_Outline",
+    )
+    # Do not implicitly rebuild shared plugin assets while processing another
+    # character. Newly written plugin packages are not always present in the
+    # next commandlet's cached Asset Registry on UE 5.5, which can otherwise
+    # mis-detect them as missing and collide with the files on disk.
+    rebuild_plugin_assets = REBUILD_PLUGIN_ASSETS
+    if rebuild_plugin_assets:
+        for generated_directory in (PLUGIN_MATERIAL_PATH, PLUGIN_TEXTURE_PATH):
+            clear_generated_directory(generated_directory)
+        import_ramp(asset_tools, "NPR_Ramp_Warm.png")
+        import_ramp(asset_tools, "NPR_Ramp_Cool.png")
+        masters = {
+            "body": create_body_master(asset_tools, "M_NPR_Body", body_defaults),
+            "skin": create_body_master(asset_tools, "M_NPR_Skin", skin_defaults),
+            "face": create_face_master(asset_tools),
+            "hair": create_hair_master(asset_tools),
+            "eye": create_eye_master(asset_tools),
+        }
+        create_outline_master(asset_tools)
+        create_face_feature_overlay_master(asset_tools)
+    else:
+        masters = {
+            "body": unreal.load_asset(f"{PLUGIN_MATERIAL_PATH}/M_NPR_Body"),
+            "skin": unreal.load_asset(f"{PLUGIN_MATERIAL_PATH}/M_NPR_Skin"),
+            "face": unreal.load_asset(f"{PLUGIN_MATERIAL_PATH}/M_NPR_Face"),
+            "hair": unreal.load_asset(f"{PLUGIN_MATERIAL_PATH}/M_NPR_Hair"),
+            "eye": unreal.load_asset(f"{PLUGIN_MATERIAL_PATH}/M_NPR_Eye"),
+        }
+        missing_plugin_assets = [
+            asset_path for asset_path in required_plugin_assets
+            if not unreal.load_asset(asset_path)
+        ]
+        if any(not material for material in masters.values()) or missing_plugin_assets:
+            raise RuntimeError(
+                "Shared ShigureShader assets are missing. Re-run once with "
+                f"SHIGURE_REBUILD_PLUGIN_ASSETS=1. Missing: {missing_plugin_assets}"
+            )
+        log("Reusing shared plugin materials; only this character's generated assets will change")
 
     source_mesh = unreal.load_asset(SOURCE_MESH_ASSET)
     if not source_mesh:
         raise RuntimeError(f"Source mesh not found: {SOURCE_MESH_ASSET}")
     source_to_target = create_instances(masters, source_mesh)
     target_mesh = create_character_mesh(source_to_target)
-    updated = update_preview_level(target_mesh)
+    if UPDATE_PLACED_ACTORS:
+        updated = update_preview_level(target_mesh)
+    else:
+        updated = 0
+        log("Skipped placed-actor updates (set SHIGURE_UPDATE_PLACED_ACTORS=1 to opt in)")
     unreal.EditorAssetLibrary.save_directory(PLUGIN_ROOT, False, True)
     unreal.EditorAssetLibrary.save_directory(PROJECT_ROOT, False, True)
     log(f"DONE: {len(source_to_target)} instances, {updated} placed mesh component(s)")

@@ -57,6 +57,16 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face")
 	FName HeadSocketName = TEXT("head");
 
+	/** Draw eyes, eyelines, and brows softly over front hair without changing the hair material. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face Overlay")
+	bool bEnableFaceFeatureOverlay = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face Overlay", meta=(ClampMin="0.0", ClampMax="1.0"))
+	float FaceFeatureOverlayOpacity = 0.68f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face Overlay")
+	TSoftObjectPtr<UMaterialInterface> FaceFeatureOverlayMaterial;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Outline")
 	bool bEnableOutline = true;
 
@@ -75,6 +85,8 @@ private:
 	void EnsureDynamicMaterials();
 	void EnsureOutlineMesh();
 	void DestroyOutlineMesh();
+	void EnsureFaceFeatureOverlayMesh();
+	void DestroyFaceFeatureOverlayMesh();
 	FTransform GetHeadReferenceTransform() const;
 
 	UPROPERTY(Transient)
@@ -85,4 +97,13 @@ private:
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UMaterialInstanceDynamic>> OutlineDynamicMaterials;
+
+	UPROPERTY(Transient)
+	TObjectPtr<USkeletalMeshComponent> FaceFeatureOverlayMesh;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UMaterialInstanceDynamic>> FaceFeatureOverlayDynamicMaterials;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UMaterialInterface>> FaceFeatureOverlaySourceMaterials;
 };

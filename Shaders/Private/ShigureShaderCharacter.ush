@@ -1,7 +1,7 @@
 // Project-plugin NPR lighting. No Unreal Engine source changes are required.
 
-#ifndef ENDFIELD_NPR_CHARACTER_USH
-#define ENDFIELD_NPR_CHARACTER_USH
+#ifndef SHIGURE_SHADER_CHARACTER_USH
+#define SHIGURE_SHADER_CHARACTER_USH
 
 float3 NPRSafeNormalize(float3 Value, float3 Fallback)
 {
@@ -18,6 +18,26 @@ float3 NPRPreserveLuminanceSaturation(float3 Color, float Saturation)
 {
 	const float Luminance = NPRLuminance(Color);
 	return lerp(float3(Luminance, Luminance, Luminance), Color, Saturation);
+}
+
+float3 NPRApplyColorDensity(float3 Color, float Density)
+{
+	const float SafeDensity = saturate(Density);
+	const float Exponent = lerp(1.0f, 1.18f, SafeDensity);
+	const float Exposure = lerp(1.0f, 0.94f, SafeDensity);
+	return pow(max(Color, float3(0.0f, 0.0f, 0.0f)), Exponent) * Exposure;
+}
+
+float3 NPRApplyOutputGrade(float3 Color)
+{
+	// Default Lit is deliberately mixed with an emissive fill later in the
+	// material graph. Compress the upper mids before that mix so bright scene
+	// lights do not wash pale VRM textures toward white.
+	const float Luminance = NPRLuminance(Color);
+	const float HighlightWeight = smoothstep(0.30f, 0.95f, Luminance);
+	const float ExposureGain = lerp(0.86f, 0.74f, HighlightWeight);
+	const float3 Exposed = Color * ExposureGain;
+	return NPRPreserveLuminanceSaturation(Exposed, 1.10f);
 }
 
 float3 NPRSampleDualRamp(
@@ -90,6 +110,7 @@ float3 ShigureShaderBody(
 	float SpecularStrength,
 	float Metallic,
 	float AOIntensity,
+	float ColorDensity,
 	float3 RimColor,
 	float RimStrength,
 	float Saturation,
@@ -112,10 +133,11 @@ float3 ShigureShaderBody(
 		WarmCoolBlend);
 	RampColor = lerp(float3(1.0f, 1.0f, 1.0f), RampColor, saturate(ShadowStrength));
 
+	const float3 DenseBaseColor = NPRApplyColorDensity(BaseColor, ColorDensity);
 	const float AO = lerp(1.0f, max(ControlMap.g, 0.30f), saturate(AOIntensity));
 	const float MatteVisibility = NPRMatteShadowVisibility(NdotL);
 	const float MatteDensity = 1.0f - (1.0f - MatteVisibility) * saturate(MatteShadowStrength) * 0.22f;
-	float3 Color = BaseColor * RampColor * AO * MatteDensity;
+	float3 Color = DenseBaseColor * RampColor * AO * MatteDensity;
 
 	const float SpecularMask = saturate(ControlMap.r);
 	const float SpecularBand = lerp(
@@ -123,19 +145,19 @@ float3 ShigureShaderBody(
 		NPRToonSpecular(N, V, L, Roughness),
 		saturate(ToonStrength));
 	const float3 DielectricSpecular = float3(0.92f, 0.94f, 1.0f);
-	const float3 SpecularColor = lerp(DielectricSpecular, BaseColor, saturate(Metallic));
+	const float3 SpecularColor = lerp(DielectricSpecular, DenseBaseColor, saturate(Metallic));
 	const float ShadowSpecularAttenuation = lerp(0.08f, 1.0f, MatteVisibility);
 	Color += SpecularColor * SpecularBand * SpecularMask * SpecularStrength * ShadowSpecularAttenuation;
 
 	// Metals receive a restrained, view-stable broad reflection in addition to
 	// the hard key highlight. Non-metals never see this term.
 	const float MetalSweep = smoothstep(0.38f, 0.72f, 1.0f - abs(dot(reflect(-V, N), L)));
-	Color += BaseColor * MetalSweep * saturate(Metallic) * SpecularMask * 0.16f;
+	Color += DenseBaseColor * MetalSweep * saturate(Metallic) * SpecularMask * 0.16f;
 
 	const float Rim = smoothstep(0.70f, 0.88f, 1.0f - NdotV) * smoothstep(-0.35f, 0.45f, NdotL);
 	Color += RimColor * Rim * RimStrength;
 	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
-	return max(Color + Emission, float3(0.0f, 0.0f, 0.0f));
+	return max(NPRApplyOutputGrade(Color) + Emission, float3(0.0f, 0.0f, 0.0f));
 }
 
 float3 ShigureShaderFace(
@@ -150,6 +172,7 @@ float3 ShigureShaderFace(
 	Texture2D FaceSDF,
 	SamplerState FaceSDFSampler,
 	float UseFaceSDF,
+	float ColorDensity,
 	float3 ShadowColor,
 	float ShadowSoftness,
 	float3 SSSColor,
@@ -181,11 +204,15 @@ float3 ShigureShaderFace(
 	const float Threshold = lerp(AnalyticThreshold, SDFThreshold, saturate(UseFaceSDF));
 	const float SignedBoundary = ForwardDot01 - (1.0f - Threshold);
 	const float SafeSoftness = max(ShadowSoftness, 0.002f);
+	// Keep the complete face plane graphic and stable. Per-pixel/vertex normals
+	// must not introduce Lambert-like cheek or nose volume here; only the
+	// head-space SDF boundary and Unreal's real occlusion shadows are retained.
 	const float FaceLit = smoothstep(-SafeSoftness, SafeSoftness, SignedBoundary);
 
-	float3 Color = BaseColor * lerp(ShadowColor, float3(1.0f, 1.0f, 1.0f), FaceLit);
+	const float3 DenseBaseColor = NPRApplyColorDensity(BaseColor, ColorDensity);
+	float3 Color = DenseBaseColor * lerp(ShadowColor, float3(1.0f, 1.0f, 1.0f), FaceLit);
 	const float BoundaryGlow = exp2(-abs(SignedBoundary) / max(SSSWidth, 0.005f) * 5.0f);
-	Color += BaseColor * SSSColor * BoundaryGlow * (1.0f - FaceLit) * 0.12f;
+	Color += DenseBaseColor * SSSColor * BoundaryGlow * (1.0f - FaceLit) * 0.12f;
 
 	// Optional soft fringe mask. Zero by default because VRM face UV layouts
 	// vary; artists can enable it per character after checking the UVs.
@@ -196,7 +223,7 @@ float3 ShigureShaderFace(
 	const float Rim = smoothstep(0.80f, 0.94f, 1.0f - NdotV);
 	Color += RimColor * Rim * RimStrength;
 	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
-	return max(Color + Emission, float3(0.0f, 0.0f, 0.0f));
+	return max(NPRApplyOutputGrade(Color) + Emission, float3(0.0f, 0.0f, 0.0f));
 }
 
 float NPRHairLobe(float3 Tangent, float3 HalfVector, float Exponent, float Threshold)
@@ -225,6 +252,7 @@ float3 ShigureShaderHair(
 	float ShadowStrength,
 	float ToonStrength,
 	float MatteShadowStrength,
+	float ColorDensity,
 	float PrimarySpecularStrength,
 	float SecondarySpecularStrength,
 	float SpecularShift,
@@ -243,6 +271,7 @@ float3 ShigureShaderHair(
 	const float NdotL = dot(N, L);
 	const float NdotV = saturate(dot(N, V));
 
+	const float3 DenseBaseColor = NPRApplyColorDensity(BaseColor, ColorDensity);
 	const float DiffuseCoordinate = NPRDiffuseCoordinate(NdotL, ShadowEdge, ShadowSoftness, ToonStrength);
 	float3 RampColor = NPRSampleDualRamp(
 		WarmRamp,
@@ -255,7 +284,7 @@ float3 ShigureShaderHair(
 	RampColor = lerp(float3(1.0f, 1.0f, 1.0f), RampColor, saturate(ShadowStrength));
 	const float MatteVisibility = NPRMatteShadowVisibility(NdotL);
 	const float MatteDensity = 1.0f - (1.0f - MatteVisibility) * saturate(MatteShadowStrength) * 0.18f;
-	float3 Color = BaseColor * RampColor
+	float3 Color = DenseBaseColor * RampColor
 		* lerp(0.72f, 1.0f, max(ControlMap.g, 0.25f)) * MatteDensity;
 
 	const float3 ShiftedPrimary = NPRSafeNormalize(T + N * SpecularShift, T);
@@ -269,7 +298,7 @@ float3 ShigureShaderHair(
 	const float Rim = smoothstep(0.68f, 0.88f, 1.0f - NdotV) * smoothstep(-0.40f, 0.30f, NdotL);
 	Color += RimColor * Rim * RimStrength;
 	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
-	return max(Color + Emission, float3(0.0f, 0.0f, 0.0f));
+	return max(NPRApplyOutputGrade(Color) + Emission, float3(0.0f, 0.0f, 0.0f));
 }
 
 float3 ShigureShaderEye(
@@ -277,13 +306,45 @@ float3 ShigureShaderEye(
 	float3 NormalWS,
 	float3 ViewDirectionWS,
 	float3 LightDirectionWS,
+	float ColorDensity,
 	float ShadowStrength,
 	float Saturation,
 	float3 Emission)
 {
-	float3 Color = BaseColor;
+	float3 Color = NPRApplyColorDensity(BaseColor, ColorDensity);
 	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
-	return max(Color + Emission, float3(0.0f, 0.0f, 0.0f));
+	return max(NPRApplyOutputGrade(Color) + Emission, float3(0.0f, 0.0f, 0.0f));
 }
 
-#endif // ENDFIELD_NPR_CHARACTER_USH
+float3 ShigureShaderFaceFeatureOverlayColor(
+	float3 BaseColor,
+	float ColorDensity,
+	float3 Emission)
+{
+	const float3 DenseBaseColor = NPRApplyColorDensity(BaseColor, ColorDensity);
+	return max(NPRApplyOutputGrade(DenseBaseColor) + Emission, float3(0.0f, 0.0f, 0.0f));
+}
+
+float ShigureShaderFaceFeatureOverlayOpacity(
+	float BaseAlpha,
+	float3 ViewDirectionWS,
+	float3 HeadForwardWS,
+	float PixelDepth,
+	float SceneDepth,
+	float OverlayOpacity)
+{
+	const float3 V = NPRSafeNormalize(ViewDirectionWS, float3(0.0f, -1.0f, 0.0f));
+	const float3 Forward = NPRSafeNormalize(HeadForwardWS, float3(0.0f, -1.0f, 0.0f));
+	// The depth-test-free feature pass is allowed only while viewing the front
+	// of the head. This prevents eyes and brows appearing through the skull.
+	const float FrontVisibility = smoothstep(0.02f, 0.30f, dot(V, Forward));
+	// SceneDepth contains the masked/opaque hair depth. Show the extra feature
+	// pass only when it is actually occluded and the occluder is close to the
+	// face. The upper cutoff rejects walls, props, and the far side of the head.
+	const float DepthGap = PixelDepth - SceneDepth;
+	const float IsOccluded = smoothstep(0.08f, 0.40f, DepthGap);
+	const float IsNearFace = 1.0f - smoothstep(7.0f, 12.0f, DepthGap);
+	return saturate(BaseAlpha * OverlayOpacity * FrontVisibility * IsOccluded * IsNearFace);
+}
+
+#endif // SHIGURE_SHADER_CHARACTER_USH

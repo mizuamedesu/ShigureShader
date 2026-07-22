@@ -12,6 +12,7 @@
 namespace ShigureShader
 {
 	static const FName OutlineComponentTag(TEXT("ShigureShaderOutline"));
+	static const FName FaceFeatureOverlayComponentTag(TEXT("ShigureShaderFaceFeatureOverlay"));
 	static const FName LightDirectionParameter(TEXT("NPR_LightDirectionWS"));
 	static const FName HeadForwardParameter(TEXT("NPR_HeadForwardWS"));
 	static const FName HeadRightParameter(TEXT("NPR_HeadRightWS"));
@@ -20,12 +21,47 @@ namespace ShigureShader
 	static const FName OutlineWidthParameter(TEXT("NPR_OutlineWidth"));
 	static const FName OutlineColorParameter(TEXT("NPR_OutlineColor"));
 	static const FName OutlineEnabledParameter(TEXT("NPR_OutlineEnabled"));
+	static const FName FaceFeatureOverlayOpacityParameter(TEXT("NPR_FaceFeatureOverlayOpacity"));
 
 	static bool IsOutlineComponent(const USkeletalMeshComponent* Component)
 	{
 		return IsValid(Component)
 			&& (Component->ComponentHasTag(OutlineComponentTag)
 				|| Component->GetName().Contains(TEXT("Outline")));
+	}
+
+	static bool IsFaceFeatureOverlayComponent(const USkeletalMeshComponent* Component)
+	{
+		return IsValid(Component)
+			&& (Component->ComponentHasTag(FaceFeatureOverlayComponentTag)
+				|| Component->GetName().Contains(TEXT("FaceFeatureOverlay")));
+	}
+
+	static bool IsAuxiliaryComponent(const USkeletalMeshComponent* Component)
+	{
+		return IsOutlineComponent(Component) || IsFaceFeatureOverlayComponent(Component);
+	}
+
+	static bool ShouldRenderFaceFeatureOverlayForSlot(
+		const USkeletalMesh* SkeletalMesh,
+		const int32 MaterialIndex,
+		const UMaterialInterface* SourceMaterial)
+	{
+		FString SearchName;
+		if (IsValid(SkeletalMesh) && SkeletalMesh->GetMaterials().IsValidIndex(MaterialIndex))
+		{
+			SearchName += SkeletalMesh->GetMaterials()[MaterialIndex].MaterialSlotName.ToString();
+		}
+		if (IsValid(SourceMaterial))
+		{
+			SearchName += TEXT(" ");
+			SearchName += SourceMaterial->GetName();
+		}
+
+		SearchName.ToLowerInline();
+		return SearchName.Contains(TEXT("eye"))
+			|| SearchName.Contains(TEXT("brow"))
+			|| SearchName.Contains(TEXT("lash"));
 	}
 
 	static bool ShouldRenderOutlineForSlot(const USkeletalMesh* SkeletalMesh, const int32 MaterialIndex)
@@ -50,6 +86,8 @@ UShigureShaderCharacterComponent::UShigureShaderCharacterComponent()
 	bTickInEditor = true;
 	OutlineMaterial = TSoftObjectPtr<UMaterialInterface>(
 		FSoftObjectPath(TEXT("/ShigureShader/Materials/M_NPR_Outline.M_NPR_Outline")));
+	FaceFeatureOverlayMaterial = TSoftObjectPtr<UMaterialInterface>(
+		FSoftObjectPath(TEXT("/ShigureShader/Materials/M_NPR_FaceFeatureOverlay.M_NPR_FaceFeatureOverlay")));
 }
 
 void UShigureShaderCharacterComponent::OnRegister()
@@ -62,7 +100,10 @@ void UShigureShaderCharacterComponent::OnUnregister()
 {
 	DynamicMaterials.Reset();
 	OutlineDynamicMaterials.Reset();
+	FaceFeatureOverlayDynamicMaterials.Reset();
+	FaceFeatureOverlaySourceMaterials.Reset();
 	OutlineMesh = nullptr;
+	FaceFeatureOverlayMesh = nullptr;
 	Super::OnUnregister();
 }
 
@@ -83,7 +124,7 @@ void UShigureShaderCharacterComponent::TickComponent(
 
 void UShigureShaderCharacterComponent::ResolveTargetMesh()
 {
-	if (IsValid(TargetMesh) && !ShigureShader::IsOutlineComponent(TargetMesh))
+	if (IsValid(TargetMesh) && !ShigureShader::IsAuxiliaryComponent(TargetMesh))
 	{
 		return;
 	}
@@ -94,7 +135,7 @@ void UShigureShaderCharacterComponent::ResolveTargetMesh()
 		TInlineComponentArray<USkeletalMeshComponent*> MeshComponents(Owner);
 		for (USkeletalMeshComponent* Candidate : MeshComponents)
 		{
-			if (IsValid(Candidate) && !ShigureShader::IsOutlineComponent(Candidate))
+			if (IsValid(Candidate) && !ShigureShader::IsAuxiliaryComponent(Candidate))
 			{
 				TargetMesh = Candidate;
 				break;
@@ -259,11 +300,149 @@ void UShigureShaderCharacterComponent::EnsureOutlineMesh()
 void UShigureShaderCharacterComponent::DestroyOutlineMesh()
 {
 	OutlineDynamicMaterials.Reset();
-	if (IsValid(OutlineMesh))
+	AActor* Owner = GetOwner();
+	if (IsValid(Owner))
+	{
+		TInlineComponentArray<USkeletalMeshComponent*> MeshComponents(Owner);
+		for (USkeletalMeshComponent* Candidate : MeshComponents)
+		{
+			if (ShigureShader::IsOutlineComponent(Candidate))
+			{
+				Candidate->DestroyComponent();
+			}
+		}
+	}
+	else if (IsValid(OutlineMesh))
 	{
 		OutlineMesh->DestroyComponent();
 	}
 	OutlineMesh = nullptr;
+}
+
+void UShigureShaderCharacterComponent::EnsureFaceFeatureOverlayMesh()
+{
+	if (!bEnableFaceFeatureOverlay || !IsValid(TargetMesh) || !TargetMesh->GetSkeletalMeshAsset())
+	{
+		DestroyFaceFeatureOverlayMesh();
+		return;
+	}
+
+	AActor* Owner = GetOwner();
+	if (!IsValid(Owner))
+	{
+		return;
+	}
+
+	if (!IsValid(FaceFeatureOverlayMesh))
+	{
+		TInlineComponentArray<USkeletalMeshComponent*> MeshComponents(Owner);
+		for (USkeletalMeshComponent* Candidate : MeshComponents)
+		{
+			if (ShigureShader::IsFaceFeatureOverlayComponent(Candidate))
+			{
+				FaceFeatureOverlayMesh = Candidate;
+				FaceFeatureOverlayMesh->ComponentTags.AddUnique(ShigureShader::FaceFeatureOverlayComponentTag);
+				break;
+			}
+		}
+	}
+
+	if (!IsValid(FaceFeatureOverlayMesh))
+	{
+		FaceFeatureOverlayMesh = NewObject<USkeletalMeshComponent>(
+			Owner,
+			TEXT("ShigureShaderFaceFeatureOverlayMesh"),
+			RF_Transactional);
+		FaceFeatureOverlayMesh->CreationMethod = EComponentCreationMethod::Instance;
+		FaceFeatureOverlayMesh->ComponentTags.AddUnique(ShigureShader::FaceFeatureOverlayComponentTag);
+		Owner->AddInstanceComponent(FaceFeatureOverlayMesh);
+		FaceFeatureOverlayMesh->SetupAttachment(TargetMesh);
+		FaceFeatureOverlayMesh->RegisterComponent();
+	}
+
+	FaceFeatureOverlayMesh->SetSkeletalMeshAsset(TargetMesh->GetSkeletalMeshAsset());
+	FaceFeatureOverlayMesh->SetLeaderPoseComponent(TargetMesh, true, false);
+	FaceFeatureOverlayMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	FaceFeatureOverlayMesh->SetGenerateOverlapEvents(false);
+	FaceFeatureOverlayMesh->SetCastShadow(false);
+	FaceFeatureOverlayMesh->SetReceivesDecals(false);
+	FaceFeatureOverlayMesh->SetRenderCustomDepth(false);
+	FaceFeatureOverlayMesh->SetTranslucentSortPriority(10);
+	FaceFeatureOverlayMesh->SetVisibility(true, true);
+	FaceFeatureOverlayMesh->SetHiddenInGame(false);
+
+	UMaterialInterface* LoadedOverlayMaterial = FaceFeatureOverlayMaterial.LoadSynchronous();
+	if (!IsValid(LoadedOverlayMaterial))
+	{
+		return;
+	}
+
+	const int32 MaterialCount = TargetMesh->GetNumMaterials();
+	bool bNeedsMaterialRebuild = FaceFeatureOverlayDynamicMaterials.Num() != MaterialCount
+		|| FaceFeatureOverlaySourceMaterials.Num() != MaterialCount;
+	if (!bNeedsMaterialRebuild)
+	{
+		for (int32 Index = 0; Index < MaterialCount; ++Index)
+		{
+			if (FaceFeatureOverlaySourceMaterials[Index] != TargetMesh->GetMaterial(Index))
+			{
+				bNeedsMaterialRebuild = true;
+				break;
+			}
+		}
+	}
+
+	if (!bNeedsMaterialRebuild)
+	{
+		return;
+	}
+
+	FaceFeatureOverlayDynamicMaterials.Reset(MaterialCount);
+	FaceFeatureOverlaySourceMaterials.Reset(MaterialCount);
+	for (int32 Index = 0; Index < MaterialCount; ++Index)
+	{
+		UMaterialInterface* SourceMaterial = TargetMesh->GetMaterial(Index);
+		UMaterialInstanceDynamic* DynamicOverlay = UMaterialInstanceDynamic::Create(LoadedOverlayMaterial, this);
+		const bool bIsFaceFeature = ShigureShader::ShouldRenderFaceFeatureOverlayForSlot(
+			TargetMesh->GetSkeletalMeshAsset(), Index, SourceMaterial);
+
+		if (bIsFaceFeature && IsValid(SourceMaterial))
+		{
+			// The generated NPR instances retain the VRM texture parameter names, so
+			// this copies the eye/brow texture, tint, and emission without touching the model.
+			DynamicOverlay->K2_CopyMaterialInstanceParameters(SourceMaterial, false);
+		}
+		DynamicOverlay->SetScalarParameterValue(
+			ShigureShader::FaceFeatureOverlayOpacityParameter,
+			bIsFaceFeature ? FaceFeatureOverlayOpacity : 0.0f);
+
+		FaceFeatureOverlayMesh->SetMaterial(Index, DynamicOverlay);
+		FaceFeatureOverlayDynamicMaterials.Add(DynamicOverlay);
+		FaceFeatureOverlaySourceMaterials.Add(SourceMaterial);
+	}
+}
+
+void UShigureShaderCharacterComponent::DestroyFaceFeatureOverlayMesh()
+{
+	FaceFeatureOverlayDynamicMaterials.Reset();
+	FaceFeatureOverlaySourceMaterials.Reset();
+	AActor* Owner = GetOwner();
+	if (IsValid(Owner))
+	{
+		TInlineComponentArray<USkeletalMeshComponent*> MeshComponents(Owner);
+		for (USkeletalMeshComponent* Candidate : MeshComponents)
+		{
+			if (ShigureShader::IsFaceFeatureOverlayComponent(Candidate))
+			{
+				Candidate->DestroyComponent();
+			}
+		}
+	}
+	else if (IsValid(FaceFeatureOverlayMesh))
+	{
+		FaceFeatureOverlayMesh->DestroyComponent();
+	}
+	FaceFeatureOverlayMesh = nullptr;
 }
 
 FTransform UShigureShaderCharacterComponent::GetHeadReferenceTransform() const
@@ -291,6 +470,7 @@ void UShigureShaderCharacterComponent::RebuildRenderer()
 	}
 	EnsureDynamicMaterials();
 	EnsureOutlineMesh();
+	EnsureFaceFeatureOverlayMesh();
 	RefreshLighting();
 }
 
@@ -333,6 +513,32 @@ void UShigureShaderCharacterComponent::RefreshLighting()
 	if (IsValid(OutlineMesh))
 	{
 		OutlineMesh->SetWorldTransform(TargetMesh->GetComponentTransform());
+	}
+
+	if (IsValid(FaceFeatureOverlayMesh))
+	{
+		FaceFeatureOverlayMesh->SetWorldTransform(TargetMesh->GetComponentTransform());
+	}
+
+	for (int32 Index = 0; Index < FaceFeatureOverlayDynamicMaterials.Num(); ++Index)
+	{
+		UMaterialInstanceDynamic* DynamicOverlay = FaceFeatureOverlayDynamicMaterials[Index];
+		if (!IsValid(DynamicOverlay))
+		{
+			continue;
+		}
+
+		const UMaterialInterface* SourceMaterial = FaceFeatureOverlaySourceMaterials.IsValidIndex(Index)
+			? FaceFeatureOverlaySourceMaterials[Index]
+			: nullptr;
+		const bool bIsFaceFeature = ShigureShader::ShouldRenderFaceFeatureOverlayForSlot(
+			TargetMesh->GetSkeletalMeshAsset(), Index, SourceMaterial);
+		DynamicOverlay->SetVectorParameterValue(
+			ShigureShader::HeadForwardParameter,
+			FLinearColor(HeadForward.X, HeadForward.Y, HeadForward.Z, 0.0f));
+		DynamicOverlay->SetScalarParameterValue(
+			ShigureShader::FaceFeatureOverlayOpacityParameter,
+			bEnableFaceFeatureOverlay && bIsFaceFeature ? FaceFeatureOverlayOpacity : 0.0f);
 	}
 
 	for (UMaterialInstanceDynamic* DynamicOutline : OutlineDynamicMaterials)
