@@ -1,0 +1,88 @@
+#pragma once
+
+#include "Components/ActorComponent.h"
+#include "ShigureShaderCharacterComponent.generated.h"
+
+class ADirectionalLight;
+class UMaterialInstanceDynamic;
+class UMaterialInterface;
+class USkeletalMeshComponent;
+
+UCLASS(ClassGroup=(Rendering), meta=(BlueprintSpawnableComponent), DisplayName="Shigure Shader Character")
+class SHIGURESHADER_API UShigureShaderCharacterComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:
+	UShigureShaderCharacterComponent();
+
+	virtual void OnRegister() override;
+	virtual void OnUnregister() override;
+	virtual void BeginPlay() override;
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+
+	UFUNCTION(BlueprintCallable, CallInEditor, Category="Shigure Shader")
+	void RebuildRenderer();
+
+	UFUNCTION(BlueprintCallable, Category="Shigure Shader")
+	void RefreshLighting();
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Target")
+	TObjectPtr<USkeletalMeshComponent> TargetMesh;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting")
+	TObjectPtr<ADirectionalLight> KeyLight;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting")
+	bool bAutoFindDirectionalLight = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting")
+	FVector DefaultLightDirectionWS = FVector(0.55, -0.45, 0.70);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting", meta=(ClampMin="0.0", ClampMax="1.0"))
+	float WarmCoolBlend = 0.62f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face")
+	FVector HeadForwardLocal = FVector(0.0, -1.0, 0.0);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face")
+	FVector HeadRightLocal = FVector(1.0, 0.0, 0.0);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face")
+	FVector HeadUpLocal = FVector(0.0, 0.0, 1.0);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face")
+	bool bUseHeadSocketRotation = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Face")
+	FName HeadSocketName = TEXT("head");
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Outline")
+	bool bEnableOutline = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Outline", meta=(ClampMin="0.0", ClampMax="5.0"))
+	float OutlineWidth = 0.16f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Outline")
+	FLinearColor OutlineColor = FLinearColor(0.040f, 0.052f, 0.078f, 1.0f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Outline")
+	TSoftObjectPtr<UMaterialInterface> OutlineMaterial;
+
+private:
+	void ResolveTargetMesh();
+	void ResolveKeyLight();
+	void EnsureDynamicMaterials();
+	void EnsureOutlineMesh();
+	void DestroyOutlineMesh();
+	FTransform GetHeadReferenceTransform() const;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UMaterialInstanceDynamic>> DynamicMaterials;
+
+	UPROPERTY(Transient)
+	TObjectPtr<USkeletalMeshComponent> OutlineMesh;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UMaterialInstanceDynamic>> OutlineDynamicMaterials;
+};

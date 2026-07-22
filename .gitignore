@@ -1,0 +1,32 @@
+# Build output
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+
+# Character source data is private and is never part of this plugin.
+SourceAssets/VRM/
+*.vrm
+*.glb
+*.gltf
+*.fbx
+*.obj
+*.blend
+*.vrma
+
+# Only the shader's known material/ramp assets are distributable.
+Content/**/*.uasset
+Content/**/*.uexp
+Content/**/*.ubulk
+!Content/Materials/
+!Content/Materials/M_NPR_*.uasset
+!Content/Textures/
+!Content/Textures/NPR_Ramp_*.uasset
+
+# IDE and OS metadata
+.idea/
+.vscode/
+.DS_Store
+*.xcworkspace/
+__pycache__/
+*.pyc

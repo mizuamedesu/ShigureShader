@@ -1,0 +1,289 @@
+// Project-plugin NPR lighting. No Unreal Engine source changes are required.
+
+#ifndef ENDFIELD_NPR_CHARACTER_USH
+#define ENDFIELD_NPR_CHARACTER_USH
+
+float3 NPRSafeNormalize(float3 Value, float3 Fallback)
+{
+	const float LengthSquared = dot(Value, Value);
+	return LengthSquared > 1.0e-6f ? Value * rsqrt(LengthSquared) : Fallback;
+}
+
+float NPRLuminance(float3 Color)
+{
+	return dot(Color, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+float3 NPRPreserveLuminanceSaturation(float3 Color, float Saturation)
+{
+	const float Luminance = NPRLuminance(Color);
+	return lerp(float3(Luminance, Luminance, Luminance), Color, Saturation);
+}
+
+float3 NPRSampleDualRamp(
+	Texture2D WarmRamp,
+	SamplerState WarmRampSampler,
+	Texture2D CoolRamp,
+	SamplerState CoolRampSampler,
+	float LightCoordinate,
+	float RampRow,
+	float WarmCoolBlend)
+{
+	const float2 RampUV = float2(clamp(LightCoordinate, 0.005f, 0.995f), clamp(RampRow, 0.005f, 0.995f));
+	const float3 Warm = Texture2DSample(WarmRamp, WarmRampSampler, RampUV).rgb;
+	const float3 Cool = Texture2DSample(CoolRamp, CoolRampSampler, RampUV).rgb;
+	return lerp(Cool, Warm, saturate(WarmCoolBlend));
+}
+
+float NPRDiffuseCoordinate(float NdotL, float ShadowEdge, float ShadowSoftness, float ToonStrength)
+{
+	const float HalfLambert = NdotL * 0.5f + 0.5f;
+	const float Width = max(ShadowSoftness, 0.002f);
+	const float Banded = smoothstep(ShadowEdge - Width, ShadowEdge + Width, HalfLambert);
+	const float Continuous = smoothstep(0.01f, 0.99f, HalfLambert);
+	const float Stylized = lerp(Continuous * 0.46f, 0.54f + Continuous * 0.46f, Banded);
+	return saturate(lerp(Continuous, Stylized, saturate(ToonStrength)));
+}
+
+float NPRToonSpecular(float3 N, float3 V, float3 L, float Roughness)
+{
+	const float3 H = NPRSafeNormalize(V + L, N);
+	const float NdotH = saturate(dot(N, H));
+	const float Threshold = lerp(0.965f, 0.68f, saturate(Roughness));
+	const float Width = lerp(0.008f, 0.025f, saturate(Roughness));
+	return smoothstep(Threshold - Width, Threshold + Width, NdotH) * step(0.0f, dot(N, L));
+}
+
+float NPRSoftSpecular(float3 N, float3 V, float3 L, float Roughness)
+{
+	const float3 H = NPRSafeNormalize(V + L, N);
+	const float NdotH = saturate(dot(N, H));
+	const float SpecularPower = lerp(128.0f, 7.0f, pow(saturate(Roughness), 0.72f));
+	return pow(NdotH, SpecularPower) * saturate(dot(N, L) * 0.5f + 0.5f);
+}
+
+float NPRMatteShadowVisibility(float NdotL)
+{
+	// A deliberately broad transition keeps the shadow volumetric and matte
+	// without reintroducing a hard cel-shading band.
+	return smoothstep(-0.32f, 0.42f, NdotL);
+}
+
+float3 ShigureShaderBody(
+	float3 BaseColor,
+	float3 NormalWS,
+	float3 ViewDirectionWS,
+	float3 LightDirectionWS,
+	float3 ControlMap,
+	Texture2D WarmRamp,
+	SamplerState WarmRampSampler,
+	Texture2D CoolRamp,
+	SamplerState CoolRampSampler,
+	float WarmCoolBlend,
+	float RampRow,
+	float ShadowEdge,
+	float ShadowSoftness,
+	float ShadowStrength,
+	float ToonStrength,
+	float MatteShadowStrength,
+	float Roughness,
+	float SpecularStrength,
+	float Metallic,
+	float AOIntensity,
+	float3 RimColor,
+	float RimStrength,
+	float Saturation,
+	float3 Emission)
+{
+	const float3 N = NPRSafeNormalize(NormalWS, float3(0.0f, 0.0f, 1.0f));
+	const float3 V = NPRSafeNormalize(ViewDirectionWS, float3(0.0f, 0.0f, 1.0f));
+	const float3 L = NPRSafeNormalize(LightDirectionWS, float3(0.55f, -0.45f, 0.70f));
+	const float NdotL = dot(N, L);
+	const float NdotV = saturate(dot(N, V));
+
+	const float DiffuseCoordinate = NPRDiffuseCoordinate(NdotL, ShadowEdge, ShadowSoftness, ToonStrength);
+	float3 RampColor = NPRSampleDualRamp(
+		WarmRamp,
+		WarmRampSampler,
+		CoolRamp,
+		CoolRampSampler,
+		DiffuseCoordinate,
+		RampRow,
+		WarmCoolBlend);
+	RampColor = lerp(float3(1.0f, 1.0f, 1.0f), RampColor, saturate(ShadowStrength));
+
+	const float AO = lerp(1.0f, max(ControlMap.g, 0.30f), saturate(AOIntensity));
+	const float MatteVisibility = NPRMatteShadowVisibility(NdotL);
+	const float MatteDensity = 1.0f - (1.0f - MatteVisibility) * saturate(MatteShadowStrength) * 0.22f;
+	float3 Color = BaseColor * RampColor * AO * MatteDensity;
+
+	const float SpecularMask = saturate(ControlMap.r);
+	const float SpecularBand = lerp(
+		NPRSoftSpecular(N, V, L, Roughness),
+		NPRToonSpecular(N, V, L, Roughness),
+		saturate(ToonStrength));
+	const float3 DielectricSpecular = float3(0.92f, 0.94f, 1.0f);
+	const float3 SpecularColor = lerp(DielectricSpecular, BaseColor, saturate(Metallic));
+	const float ShadowSpecularAttenuation = lerp(0.08f, 1.0f, MatteVisibility);
+	Color += SpecularColor * SpecularBand * SpecularMask * SpecularStrength * ShadowSpecularAttenuation;
+
+	// Metals receive a restrained, view-stable broad reflection in addition to
+	// the hard key highlight. Non-metals never see this term.
+	const float MetalSweep = smoothstep(0.38f, 0.72f, 1.0f - abs(dot(reflect(-V, N), L)));
+	Color += BaseColor * MetalSweep * saturate(Metallic) * SpecularMask * 0.16f;
+
+	const float Rim = smoothstep(0.70f, 0.88f, 1.0f - NdotV) * smoothstep(-0.35f, 0.45f, NdotL);
+	Color += RimColor * Rim * RimStrength;
+	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
+	return max(Color + Emission, float3(0.0f, 0.0f, 0.0f));
+}
+
+float3 ShigureShaderFace(
+	float3 BaseColor,
+	float2 FaceUV,
+	float3 NormalWS,
+	float3 ViewDirectionWS,
+	float3 LightDirectionWS,
+	float3 HeadForwardWS,
+	float3 HeadRightWS,
+	float3 HeadUpWS,
+	Texture2D FaceSDF,
+	SamplerState FaceSDFSampler,
+	float UseFaceSDF,
+	float3 ShadowColor,
+	float ShadowSoftness,
+	float3 SSSColor,
+	float SSSWidth,
+	float HairShadowStrength,
+	float3 RimColor,
+	float RimStrength,
+	float Saturation,
+	float3 Emission)
+{
+	const float3 V = NPRSafeNormalize(ViewDirectionWS, float3(0.0f, 0.0f, 1.0f));
+	const float3 L = NPRSafeNormalize(LightDirectionWS, float3(0.55f, -0.45f, 0.70f));
+	const float3 N = NPRSafeNormalize(NormalWS, HeadForwardWS);
+	const float3 Forward = NPRSafeNormalize(HeadForwardWS, float3(0.0f, -1.0f, 0.0f));
+	const float3 Right = NPRSafeNormalize(HeadRightWS, float3(1.0f, 0.0f, 0.0f));
+	const float3 Up = NPRSafeNormalize(HeadUpWS, float3(0.0f, 0.0f, 1.0f));
+	const float NdotL = dot(N, L);
+
+	const float3 PlanarLight = NPRSafeNormalize(L - Up * dot(L, Up), Forward);
+	const float RightDot = dot(PlanarLight, Right);
+	const float ForwardDot01 = dot(PlanarLight, Forward) * 0.5f + 0.5f;
+	const float MirrorSelector = step(0.0f, RightDot);
+	const float MirroredU = lerp(FaceUV.x, 1.0f - FaceUV.x, MirrorSelector);
+	const float2 MirroredUV = float2(MirroredU, FaceUV.y);
+
+	const float SDFThreshold = Texture2DSample(FaceSDF, FaceSDFSampler, MirroredUV).a;
+	const float VerticalCurve = pow(saturate(1.0f - abs(FaceUV.y * 2.0f - 1.0f)), 2.0f) * 0.10f;
+	const float AnalyticThreshold = saturate(MirroredU * 0.90f + VerticalCurve);
+	const float Threshold = lerp(AnalyticThreshold, SDFThreshold, saturate(UseFaceSDF));
+	const float SignedBoundary = ForwardDot01 - (1.0f - Threshold);
+	const float SafeSoftness = max(ShadowSoftness, 0.002f);
+	const float FaceLit = smoothstep(-SafeSoftness, SafeSoftness, SignedBoundary);
+
+	float3 Color = BaseColor * lerp(ShadowColor, float3(1.0f, 1.0f, 1.0f), FaceLit);
+	const float BoundaryGlow = exp2(-abs(SignedBoundary) / max(SSSWidth, 0.005f) * 5.0f);
+	Color += BaseColor * SSSColor * BoundaryGlow * (1.0f - FaceLit) * 0.12f;
+
+	// Optional soft fringe mask. Zero by default because VRM face UV layouts
+	// vary; artists can enable it per character after checking the UVs.
+	const float FringeMask = smoothstep(0.72f, 0.96f, FaceUV.y) * (1.0f - FaceLit);
+	Color *= 1.0f - FringeMask * saturate(HairShadowStrength);
+
+	const float NdotV = saturate(dot(N, V));
+	const float Rim = smoothstep(0.80f, 0.94f, 1.0f - NdotV);
+	Color += RimColor * Rim * RimStrength;
+	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
+	return max(Color + Emission, float3(0.0f, 0.0f, 0.0f));
+}
+
+float NPRHairLobe(float3 Tangent, float3 HalfVector, float Exponent, float Threshold)
+{
+	const float TangentDotHalf = dot(Tangent, HalfVector);
+	const float SinTangentHalf = sqrt(saturate(1.0f - TangentDotHalf * TangentDotHalf));
+	const float Lobe = pow(SinTangentHalf, max(Exponent, 1.0f));
+	return smoothstep(Threshold - 0.055f, Threshold + 0.055f, Lobe);
+}
+
+float3 ShigureShaderHair(
+	float3 BaseColor,
+	float3 NormalWS,
+	float3 TangentWS,
+	float3 ViewDirectionWS,
+	float3 LightDirectionWS,
+	float3 ControlMap,
+	Texture2D WarmRamp,
+	SamplerState WarmRampSampler,
+	Texture2D CoolRamp,
+	SamplerState CoolRampSampler,
+	float WarmCoolBlend,
+	float RampRow,
+	float ShadowEdge,
+	float ShadowSoftness,
+	float ShadowStrength,
+	float ToonStrength,
+	float MatteShadowStrength,
+	float PrimarySpecularStrength,
+	float SecondarySpecularStrength,
+	float SpecularShift,
+	float3 PrimarySpecularColor,
+	float3 SecondarySpecularColor,
+	float3 RimColor,
+	float RimStrength,
+	float Saturation,
+	float3 Emission)
+{
+	const float3 N = NPRSafeNormalize(NormalWS, float3(0.0f, 0.0f, 1.0f));
+	const float3 T = NPRSafeNormalize(TangentWS, float3(1.0f, 0.0f, 0.0f));
+	const float3 V = NPRSafeNormalize(ViewDirectionWS, float3(0.0f, 0.0f, 1.0f));
+	const float3 L = NPRSafeNormalize(LightDirectionWS, float3(0.55f, -0.45f, 0.70f));
+	const float3 H = NPRSafeNormalize(V + L, N);
+	const float NdotL = dot(N, L);
+	const float NdotV = saturate(dot(N, V));
+
+	const float DiffuseCoordinate = NPRDiffuseCoordinate(NdotL, ShadowEdge, ShadowSoftness, ToonStrength);
+	float3 RampColor = NPRSampleDualRamp(
+		WarmRamp,
+		WarmRampSampler,
+		CoolRamp,
+		CoolRampSampler,
+		DiffuseCoordinate,
+		RampRow,
+		WarmCoolBlend);
+	RampColor = lerp(float3(1.0f, 1.0f, 1.0f), RampColor, saturate(ShadowStrength));
+	const float MatteVisibility = NPRMatteShadowVisibility(NdotL);
+	const float MatteDensity = 1.0f - (1.0f - MatteVisibility) * saturate(MatteShadowStrength) * 0.18f;
+	float3 Color = BaseColor * RampColor
+		* lerp(0.72f, 1.0f, max(ControlMap.g, 0.25f)) * MatteDensity;
+
+	const float3 ShiftedPrimary = NPRSafeNormalize(T + N * SpecularShift, T);
+	const float3 ShiftedSecondary = NPRSafeNormalize(T - N * SpecularShift * 1.7f, T);
+	const float PrimaryLobe = NPRHairLobe(ShiftedPrimary, H, 28.0f, 0.54f);
+	const float SecondaryLobe = NPRHairLobe(ShiftedSecondary, H, 8.0f, 0.66f);
+	const float SpecularMask = saturate(ControlMap.r) * lerp(0.12f, 1.0f, MatteVisibility);
+	Color += PrimarySpecularColor * PrimaryLobe * PrimarySpecularStrength * SpecularMask;
+	Color += SecondarySpecularColor * SecondaryLobe * SecondarySpecularStrength * SpecularMask;
+
+	const float Rim = smoothstep(0.68f, 0.88f, 1.0f - NdotV) * smoothstep(-0.40f, 0.30f, NdotL);
+	Color += RimColor * Rim * RimStrength;
+	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
+	return max(Color + Emission, float3(0.0f, 0.0f, 0.0f));
+}
+
+float3 ShigureShaderEye(
+	float3 BaseColor,
+	float3 NormalWS,
+	float3 ViewDirectionWS,
+	float3 LightDirectionWS,
+	float ShadowStrength,
+	float Saturation,
+	float3 Emission)
+{
+	float3 Color = BaseColor;
+	Color = NPRPreserveLuminanceSaturation(Color, Saturation);
+	return max(Color + Emission, float3(0.0f, 0.0f, 0.0f));
+}
+
+#endif // ENDFIELD_NPR_CHARACTER_USH
