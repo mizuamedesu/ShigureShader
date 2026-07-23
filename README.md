@@ -27,7 +27,9 @@ UE 5.5向けのキャラクターNPRプラグインです。Unreal Engine本体�
    Material Instanceを割り当てます。
 
 コンポーネントはActor上のSkeletal Meshを自動検出します。`Key Light`が未指定なら、
-シーン内で最も強いDirectional Lightを使用します。
+シーン内で最も強いDirectional Lightを使用します。自動生成を使う場合は、生成された
+Character Profileをコンポーネントへ設定することでキャラクター固有のスロット対応と頭部軸も
+同時に使用できます。
 
 ## このサンプルVRMを再生成
 
@@ -43,10 +45,36 @@ UE 5.5向けのキャラクターNPRプラグインです。Unreal Engine本体�
 
 - プラグイン共通アセット: `/ShigureShader/Materials`, `/ShigureShader/Textures`
 - キャラクター固有アセット: `/Game/ShigureShaderGenerated/<Skeletal Mesh名>`
+- 永続Character Profile: `/Game/ShigureShaderProfiles/P_<Skeletal Mesh名>_ShigureProfile`
 
 モデルごとに生成先を分離するため、別のVRMを処理しても既存キャラクターのMaterial
 Instanceやテクスチャ参照は上書きされません。元のVRM/Skeletal Meshは変更しません。
 モデルデータはプラグインや配布ZIPへ含めません。
+
+## Character Profile
+
+初回生成時にSkeletal Meshの全マテリアルスロットからCharacter Profileを作成します。
+2回目以降は既存Profileを読み込み、手動調整したルールを維持します。生成MIを作り直しても
+Profileと複製Skeletal Meshのパッケージは削除しないため、配置済みActorの参照も維持されます。
+
+各`Material Rule`は次を保持します。
+
+- `Slot Name`: 完全一致するSkeletal Meshスロット名。最優先の識別子
+- `Material Name`: スロット名が変わった場合の元マテリアル名フォールバック
+- `Role`: Body / Skin / Face / Hair / Eye。使用するマスター材を明示
+- `Disable Shadow Casting`: そのセクションだけ自己投影を切り、外部影の受光は維持
+
+`Automatic Material Fallback`を有効にしたスロットだけ、名前による自動判定を使用します。
+つまり`hair`や`skin`などの命名規則は初期Profile作成と未設定スロットのフォールバックに限定され、
+通常の再生成結果は完全一致のProfileルールで決まります。命名規則が異なるVRMでも、Profileの
+`Role`を直せばEngineコードやHLSLを変更せず適用できます。
+
+Profileには`Head Socket Name`、`Use Head Socket Rotation`、`Head Forward/Right/Up Local`
+も保存します。正面軸やボーン構成が異なるキャラクターはここだけを調整できます。
+
+既存の別Profileを明示する場合は次を指定します。
+
+`SHIGURE_CHARACTER_PROFILE=/Game/Characters/P_MyCharacter_ShigureProfile`
 
 配置済みActorも生成メッシュへ置き換える場合だけ、次を追加します。
 
@@ -54,6 +82,7 @@ Instanceやテクスチャ参照は上書きされません。元のVRM/Skeletal
 
 デフォルトではレベルを変更しません。プラグイン共通のマスター材を再生成する必要がある
 場合だけ `SHIGURE_REBUILD_PLUGIN_ASSETS=1` を指定します。
+VRM4Uデフォルト材との比較用Actorには`ShigureOriginal`タグを付けると、配置更新の対象外になります。
 
 ## テクスチャ規約
 
@@ -94,6 +123,6 @@ Faceは`NPR_AmbientFillStrength = 0.36`を使用します。
 ## 主なファイル
 
 - `Shaders/Private/ShigureShaderCharacter.ush`: 部位別HLSL
-- `Source/ShigureShader`: ランタイムのライト同期と輪郭メッシュ
+- `Source/ShigureShader`: Character Profile、ランタイムのライト同期と輪郭メッシュ
 - `Source/ShigureShaderEditor`: UE 5.5 Pythonで非公開のWPO接続だけを補助
-- `Content/Python/build_shigure_shader.py`: マスター材・MI・複製VRMの自動生成
+- `Content/Python/build_shigure_shader.py`: Profile・マスター材・MI・複製VRMの自動生成

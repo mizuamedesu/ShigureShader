@@ -6,6 +6,7 @@
 class ADirectionalLight;
 class UMaterialInstanceDynamic;
 class UMaterialInterface;
+class UShigureShaderCharacterProfile;
 class USkeletalMeshComponent;
 
 UCLASS(ClassGroup=(Rendering), meta=(BlueprintSpawnableComponent), DisplayName="Shigure Shader Character")
@@ -29,6 +30,10 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Target")
 	TObjectPtr<USkeletalMeshComponent> TargetMesh;
+
+	/** Optional persistent per-character slot mapping and head-axis configuration. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Target")
+	TObjectPtr<UShigureShaderCharacterProfile> CharacterProfile;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Shigure Shader|Lighting")
 	TObjectPtr<ADirectionalLight> KeyLight;

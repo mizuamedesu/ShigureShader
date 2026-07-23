@@ -9,11 +9,13 @@
 #include "EngineUtils.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "ShigureShaderCharacterProfile.h"
 
 namespace ShigureShader
 {
 	static const FName OutlineComponentTag(TEXT("ShigureShaderOutline"));
 	static const FName FaceFeatureOverlayComponentTag(TEXT("ShigureShaderFaceFeatureOverlay"));
+	static const FName OriginalComparisonActorTag(TEXT("ShigureOriginal"));
 	static const FName LightDirectionParameter(TEXT("NPR_LightDirectionWS"));
 	static const FName HeadForwardParameter(TEXT("NPR_HeadForwardWS"));
 	static const FName HeadRightParameter(TEXT("NPR_HeadRightWS"));
@@ -42,6 +44,12 @@ namespace ShigureShader
 	static bool IsAuxiliaryComponent(const USkeletalMeshComponent* Component)
 	{
 		return IsOutlineComponent(Component) || IsFaceFeatureOverlayComponent(Component);
+	}
+
+	static bool IsOriginalComparisonActor(const UActorComponent* Component)
+	{
+		const AActor* Owner = IsValid(Component) ? Component->GetOwner() : nullptr;
+		return IsValid(Owner) && Owner->ActorHasTag(OriginalComparisonActorTag);
 	}
 
 	static bool ShouldRenderFaceFeatureOverlayForSlot(
@@ -95,6 +103,11 @@ UShigureShaderCharacterComponent::UShigureShaderCharacterComponent()
 void UShigureShaderCharacterComponent::OnRegister()
 {
 	Super::OnRegister();
+	if (ShigureShader::IsOriginalComparisonActor(this))
+	{
+		SetComponentTickEnabled(false);
+		return;
+	}
 	RebuildRenderer();
 }
 
@@ -112,6 +125,11 @@ void UShigureShaderCharacterComponent::OnUnregister()
 void UShigureShaderCharacterComponent::BeginPlay()
 {
 	Super::BeginPlay();
+	if (ShigureShader::IsOriginalComparisonActor(this))
+	{
+		SetComponentTickEnabled(false);
+		return;
+	}
 	RebuildRenderer();
 }
 
@@ -121,6 +139,10 @@ void UShigureShaderCharacterComponent::TickComponent(
 	FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	if (ShigureShader::IsOriginalComparisonActor(this))
+	{
+		return;
+	}
 	RefreshLighting();
 }
 
@@ -454,9 +476,16 @@ FTransform UShigureShaderCharacterComponent::GetHeadReferenceTransform() const
 		return FTransform::Identity;
 	}
 
-	if (bUseHeadSocketRotation && TargetMesh->DoesSocketExist(HeadSocketName))
+	const bool bEffectiveUseHeadSocketRotation = IsValid(CharacterProfile)
+		? CharacterProfile->bUseHeadSocketRotation
+		: bUseHeadSocketRotation;
+	const FName EffectiveHeadSocketName = IsValid(CharacterProfile)
+		? CharacterProfile->HeadSocketName
+		: HeadSocketName;
+
+	if (bEffectiveUseHeadSocketRotation && TargetMesh->DoesSocketExist(EffectiveHeadSocketName))
 	{
-		return TargetMesh->GetSocketTransform(HeadSocketName, RTS_World);
+		return TargetMesh->GetSocketTransform(EffectiveHeadSocketName, RTS_World);
 	}
 
 	return TargetMesh->GetComponentTransform();
@@ -464,6 +493,14 @@ FTransform UShigureShaderCharacterComponent::GetHeadReferenceTransform() const
 
 void UShigureShaderCharacterComponent::RebuildRenderer()
 {
+	if (ShigureShader::IsOriginalComparisonActor(this))
+	{
+		SetComponentTickEnabled(false);
+		DestroyOutlineMesh();
+		DestroyFaceFeatureOverlayMesh();
+		DynamicMaterials.Reset();
+		return;
+	}
 	ResolveTargetMesh();
 	ResolveKeyLight();
 	if (IsValid(TargetMesh))
@@ -478,6 +515,10 @@ void UShigureShaderCharacterComponent::RebuildRenderer()
 
 void UShigureShaderCharacterComponent::RefreshLighting()
 {
+	if (ShigureShader::IsOriginalComparisonActor(this))
+	{
+		return;
+	}
 	ResolveTargetMesh();
 	ResolveKeyLight();
 	EnsureDynamicMaterials();
@@ -494,16 +535,28 @@ void UShigureShaderCharacterComponent::RefreshLighting()
 	}
 
 	const FTransform HeadTransform = GetHeadReferenceTransform();
-	const FVector HeadForward = HeadTransform.TransformVectorNoScale(HeadForwardLocal).GetSafeNormal();
-	const FVector HeadRight = HeadTransform.TransformVectorNoScale(HeadRightLocal).GetSafeNormal();
-	const FVector HeadUp = HeadTransform.TransformVectorNoScale(HeadUpLocal).GetSafeNormal();
+	const FVector EffectiveHeadForwardLocal = IsValid(CharacterProfile)
+		? CharacterProfile->HeadForwardLocal
+		: HeadForwardLocal;
+	const FVector EffectiveHeadRightLocal = IsValid(CharacterProfile)
+		? CharacterProfile->HeadRightLocal
+		: HeadRightLocal;
+	const FVector EffectiveHeadUpLocal = IsValid(CharacterProfile)
+		? CharacterProfile->HeadUpLocal
+		: HeadUpLocal;
+	const FName EffectiveHeadSocketName = IsValid(CharacterProfile)
+		? CharacterProfile->HeadSocketName
+		: HeadSocketName;
+	const FVector HeadForward = HeadTransform.TransformVectorNoScale(EffectiveHeadForwardLocal).GetSafeNormal();
+	const FVector HeadRight = HeadTransform.TransformVectorNoScale(EffectiveHeadRightLocal).GetSafeNormal();
+	const FVector HeadUp = HeadTransform.TransformVectorNoScale(EffectiveHeadUpLocal).GetSafeNormal();
 	UWorld* World = GetWorld();
 
 	float TargetEnvironmentVisibility = 1.0f;
 	if (bTraceEnvironmentVisibility && IsValid(KeyLight) && IsValid(World))
 	{
-		const FVector TraceOrigin = TargetMesh->DoesSocketExist(HeadSocketName)
-			? TargetMesh->GetSocketLocation(HeadSocketName)
+		const FVector TraceOrigin = TargetMesh->DoesSocketExist(EffectiveHeadSocketName)
+			? TargetMesh->GetSocketLocation(EffectiveHeadSocketName)
 			: TargetMesh->Bounds.Origin;
 		const float TraceRadius = FMath::Max(EnvironmentTraceRadius, 0.0f);
 		const FVector TraceOffsets[] =

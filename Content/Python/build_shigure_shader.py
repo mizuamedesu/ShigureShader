@@ -7,6 +7,11 @@ are never edited.
 
 Set SHIGURE_SOURCE_MESH_ASSET to the source Skeletal Mesh asset path. The source
 model path is intentionally not stored in this distributable plugin.
+
+Each source mesh gets a persistent Character Profile under
+/Game/ShigureShaderProfiles. Set SHIGURE_CHARACTER_PROFILE to use another
+profile asset. Exact material-slot rules in the profile take precedence over
+the optional name-based fallback.
 """
 
 import os
@@ -23,6 +28,12 @@ SOURCE_MESH_NAME = SOURCE_MESH_ASSET.rsplit("/", 1)[-1] if SOURCE_MESH_ASSET els
 SOURCE_MESH_KEY = re.sub(r"[^A-Za-z0-9_]+", "_", SOURCE_MESH_NAME)
 PROJECT_ROOT = "/Game/ShigureShaderGenerated"
 MODEL_ROOT = f"{PROJECT_ROOT}/{SOURCE_MESH_KEY}"
+PROFILE_ROOT = "/Game/ShigureShaderProfiles"
+PROFILE_ASSET_OVERRIDE = os.environ.get("SHIGURE_CHARACTER_PROFILE", "").strip()
+CHARACTER_PROFILE_ASSET = (
+    PROFILE_ASSET_OVERRIDE
+    or f"{PROFILE_ROOT}/P_{SOURCE_MESH_KEY}_ShigureProfile"
+)
 INSTANCE_PATH = f"{MODEL_ROOT}/Materials/Instances"
 CHARACTER_PATH = f"{MODEL_ROOT}/Character"
 TARGET_MESH_ASSET = f"{CHARACTER_PATH}/{SOURCE_MESH_NAME}_Shigure"
@@ -720,8 +731,8 @@ def first_vector(material_instance, available_names, candidates, fallback):
     return fallback
 
 
-def classify_material(material_name):
-    lowered = material_name.lower()
+def classify_material(material_name, slot_name=""):
+    lowered = f"{slot_name} {material_name}".lower()
     if "_face_00_skin" in lowered:
         return "face"
     if "hair" in lowered:
@@ -733,12 +744,149 @@ def classify_material(material_name):
     return "body"
 
 
-def disable_local_face_shadow_casting(skeletal_mesh):
+def should_disable_shadow_casting(material_name, slot_name=""):
+    lowered = f"{slot_name} {material_name}".lower()
+    is_front_hair = "hair" in lowered and "hairback" not in lowered
+    is_face_detail = "_face_00_skin" in lowered or any(
+        token in lowered for token in ("eye", "brow", "mouth", "eyeline")
+    )
+    return is_front_hair or is_face_detail
+
+
+def role_for_category(category):
+    return {
+        "body": unreal.ShigureShaderMaterialRole.BODY,
+        "skin": unreal.ShigureShaderMaterialRole.SKIN,
+        "face": unreal.ShigureShaderMaterialRole.FACE,
+        "hair": unreal.ShigureShaderMaterialRole.HAIR,
+        "eye": unreal.ShigureShaderMaterialRole.EYE,
+    }[category]
+
+
+def category_for_role(role):
+    return {
+        unreal.ShigureShaderMaterialRole.BODY: "body",
+        unreal.ShigureShaderMaterialRole.SKIN: "skin",
+        unreal.ShigureShaderMaterialRole.FACE: "face",
+        unreal.ShigureShaderMaterialRole.HAIR: "hair",
+        unreal.ShigureShaderMaterialRole.EYE: "eye",
+    }.get(role)
+
+
+def profile_rule_maps(profile):
+    by_slot = {}
+    by_material = {}
+    for rule in profile.get_editor_property("material_rules"):
+        slot_name = str(rule.get_editor_property("slot_name")).lower()
+        material_name = str(rule.get_editor_property("material_name")).lower()
+        if slot_name and slot_name != "none":
+            by_slot[slot_name] = rule
+        if material_name and material_name != "none":
+            by_material[material_name] = rule
+    return by_slot, by_material
+
+
+def find_profile_rule(profile, slot_name, material_name):
+    by_slot, by_material = profile_rule_maps(profile)
+    return (
+        by_slot.get(str(slot_name).lower())
+        or by_material.get(str(material_name).lower())
+    )
+
+
+def resolve_material_category(profile, slot_name, material_name):
+    rule = find_profile_rule(profile, slot_name, material_name)
+    if rule:
+        category = category_for_role(rule.get_editor_property("role"))
+        if category:
+            return category
+    if profile.get_editor_property("use_automatic_material_fallback"):
+        return classify_material(material_name, slot_name)
+    return "body"
+
+
+def load_or_create_character_profile(asset_tools, source_mesh):
+    profile = unreal.load_asset(CHARACTER_PROFILE_ASSET)
+    if PROFILE_ASSET_OVERRIDE and not profile:
+        raise RuntimeError(
+            f"SHIGURE_CHARACTER_PROFILE does not exist: {CHARACTER_PROFILE_ASSET}"
+        )
+
+    created = False
+    if not profile:
+        profile_name = CHARACTER_PROFILE_ASSET.rsplit("/", 1)[-1]
+        profile_path = CHARACTER_PROFILE_ASSET.rsplit("/", 1)[0]
+        unreal.EditorAssetLibrary.make_directory(profile_path)
+        factory = unreal.DataAssetFactory()
+        factory.set_editor_property("data_asset_class", unreal.ShigureShaderCharacterProfile)
+        profile = asset_tools.create_asset(
+            profile_name,
+            profile_path,
+            unreal.ShigureShaderCharacterProfile,
+            factory,
+        )
+        if not profile:
+            raise RuntimeError(f"Could not create Character Profile: {CHARACTER_PROFILE_ASSET}")
+        created = True
+
+    if not isinstance(profile, unreal.ShigureShaderCharacterProfile):
+        raise RuntimeError(
+            f"Character Profile has the wrong asset class: {CHARACTER_PROFILE_ASSET}"
+        )
+
+    rules = list(profile.get_editor_property("material_rules"))
+    existing_slots = {
+        str(rule.get_editor_property("slot_name")).lower()
+        for rule in rules
+        if str(rule.get_editor_property("slot_name")).lower() not in ("", "none")
+    }
+    existing_materials = {
+        str(rule.get_editor_property("material_name")).lower()
+        for rule in rules
+        if str(rule.get_editor_property("material_name")).lower() not in ("", "none")
+    }
+    added = 0
+    for source_slot in source_mesh.get_editor_property("materials"):
+        slot_name = str(source_slot.get_editor_property("material_slot_name"))
+        source_material = source_slot.get_editor_property("material_interface")
+        material_name = source_material.get_name() if source_material else ""
+        if (
+            slot_name.lower() in existing_slots
+            or (not created and material_name.lower() in existing_materials)
+        ):
+            continue
+        rule = unreal.ShigureShaderMaterialRule()
+        rule.set_editor_property("slot_name", slot_name)
+        rule.set_editor_property("material_name", material_name)
+        rule.set_editor_property(
+            "role",
+            role_for_category(classify_material(material_name, slot_name)),
+        )
+        rule.set_editor_property(
+            "disable_shadow_casting",
+            should_disable_shadow_casting(material_name, slot_name),
+        )
+        rules.append(rule)
+        existing_slots.add(slot_name.lower())
+        existing_materials.add(material_name.lower())
+        added += 1
+
+    if added:
+        profile.set_editor_property("material_rules", rules)
+    if created or added:
+        unreal.EditorAssetLibrary.save_loaded_asset(profile, False)
+    log(
+        f"{'Created' if created else 'Loaded'} Character Profile "
+        f"{profile.get_path_name()} ({len(rules)} rules, {added} added)"
+    )
+    return profile
+
+
+def disable_local_face_shadow_casting(skeletal_mesh, profile):
     """Keep external shadow receiving while removing face-detail and front-hair self projection."""
     subsystem = unreal.get_editor_subsystem(unreal.SkeletalMeshEditorSubsystem)
     materials = list(skeletal_mesh.get_editor_property("materials"))
-    front_hair_sections = 0
-    face_detail_sections = 0
+    disabled_sections = 0
     lod_count = subsystem.get_lod_count(skeletal_mesh)
     for lod_index in range(lod_count):
         section_count = subsystem.get_num_sections(skeletal_mesh, lod_index)
@@ -748,28 +896,26 @@ def disable_local_face_shadow_casting(skeletal_mesh):
                 continue
             slot = materials[material_index]
             material = slot.get_editor_property("material_interface")
-            search_name = str(slot.get_editor_property("material_slot_name"))
-            if material:
-                search_name += f" {material.get_name()}"
-            lowered = search_name.lower()
-            is_front_hair = "hair" in lowered and "hairback" not in lowered
-            is_face_detail = "_face_00_skin" in lowered or any(
-                token in lowered for token in ("eye", "brow", "mouth", "eyeline")
-            )
-            if is_front_hair or is_face_detail:
-                if not subsystem.set_section_cast_shadow(skeletal_mesh, lod_index, section_index, False):
-                    raise RuntimeError(
-                        f"Could not disable local face shadow for LOD {lod_index} section {section_index}"
-                    )
-                front_hair_sections += 1 if is_front_hair else 0
-                face_detail_sections += 1 if is_face_detail else 0
-    log(
-        f"Disabled local facial shadow casting on {face_detail_sections} face/detail section(s) "
-        f"and {front_hair_sections} front-hair section(s)"
-    )
+            slot_name = str(slot.get_editor_property("material_slot_name"))
+            material_name = material.get_name() if material else ""
+            rule = find_profile_rule(profile, slot_name, material_name)
+            if rule:
+                disable_casting = rule.get_editor_property("disable_shadow_casting")
+            elif profile.get_editor_property("use_automatic_material_fallback"):
+                disable_casting = should_disable_shadow_casting(material_name, slot_name)
+            else:
+                disable_casting = False
+            if not subsystem.set_section_cast_shadow(
+                skeletal_mesh, lod_index, section_index, not disable_casting
+            ):
+                raise RuntimeError(
+                    f"Could not set section shadow casting for LOD {lod_index} section {section_index}"
+                )
+            disabled_sections += 1 if disable_casting else 0
+    log(f"Character Profile disabled shadow casting on {disabled_sections} section(s)")
 
 
-def create_instances(masters, source_mesh):
+def create_instances(masters, source_mesh, profile):
     source_materials = list(source_mesh.get_editor_property("materials"))
     source_to_target = {}
     for source_slot in source_materials:
@@ -777,14 +923,16 @@ def create_instances(masters, source_mesh):
         if not source_material:
             continue
         source_path = source_material.get_path_name().split(".")[0]
-        if source_path in source_to_target:
-            continue
         if not isinstance(source_material, unreal.MaterialInstanceConstant):
             log(f"Skipping non-constant source material {source_path}")
             continue
 
         source_name = source_material.get_name()
-        category = classify_material(source_name)
+        slot_name = str(source_slot.get_editor_property("material_slot_name"))
+        category = resolve_material_category(profile, slot_name, source_name)
+        source_key = (source_path, category)
+        if source_key in source_to_target:
+            continue
         texture_names = parameter_names(source_material, "texture")
         vector_names = parameter_names(source_material, "vector")
         base_texture = first_texture(
@@ -812,7 +960,21 @@ def create_instances(masters, source_mesh):
             )
 
         suffix = re.sub(r"[^A-Za-z0-9_]+", "_", source_name.removeprefix("MI_"))
-        target_name = f"MI_NPR_{suffix}"
+        category_count = len(
+            {
+                resolve_material_category(
+                    profile,
+                    str(slot.get_editor_property("material_slot_name")),
+                    slot.get_editor_property("material_interface").get_name(),
+                )
+                for slot in source_materials
+                if slot.get_editor_property("material_interface")
+                and slot.get_editor_property("material_interface").get_path_name().split(".")[0]
+                == source_path
+            }
+        )
+        category_suffix = f"_{category.capitalize()}" if category_count > 1 else ""
+        target_name = f"MI_NPR_{suffix}{category_suffix}"
         target_path = f"{INSTANCE_PATH}/{target_name}"
         target_material = unreal.EditorAssetLibrary.duplicate_asset(source_path, target_path)
         if not target_material:
@@ -860,33 +1022,44 @@ def create_instances(masters, source_mesh):
 
         unreal.MaterialEditingLibrary.update_material_instance(target_material)
         unreal.EditorAssetLibrary.save_loaded_asset(target_material, False)
-        source_to_target[source_path] = target_material
-        log(f"{category.upper():4s} {target_path}")
+        source_to_target[source_key] = target_material
+        log(f"{category.upper():4s} {slot_name} -> {target_path}")
     return source_to_target
 
 
-def create_character_mesh(source_to_target):
-    target_mesh = unreal.EditorAssetLibrary.duplicate_asset(SOURCE_MESH_ASSET, TARGET_MESH_ASSET)
+def create_character_mesh(source_mesh, source_to_target, profile):
+    target_mesh = unreal.load_asset(TARGET_MESH_ASSET)
+    if not target_mesh:
+        target_mesh = unreal.EditorAssetLibrary.duplicate_asset(SOURCE_MESH_ASSET, TARGET_MESH_ASSET)
     if not target_mesh:
         raise RuntimeError(f"Could not duplicate {SOURCE_MESH_ASSET}")
     slots = list(target_mesh.get_editor_property("materials"))
+    source_slots = list(source_mesh.get_editor_property("materials"))
+    if len(slots) != len(source_slots):
+        raise RuntimeError(
+            f"Source/generated material-slot count changed ({len(source_slots)} vs {len(slots)}). "
+            f"Delete {TARGET_MESH_ASSET} once, then rebuild."
+        )
     assigned = 0
-    for slot in slots:
-        current = slot.get_editor_property("material_interface")
-        if not current:
+    for slot, source_slot in zip(slots, source_slots):
+        source_material = source_slot.get_editor_property("material_interface")
+        if not source_material:
             continue
-        target_material = source_to_target.get(current.get_path_name().split(".")[0])
+        source_path = source_material.get_path_name().split(".")[0]
+        slot_name = str(source_slot.get_editor_property("material_slot_name"))
+        category = resolve_material_category(profile, slot_name, source_material.get_name())
+        target_material = source_to_target.get((source_path, category))
         if target_material:
             slot.set_editor_property("material_interface", target_material)
             assigned += 1
     target_mesh.set_editor_property("materials", slots)
-    disable_local_face_shadow_casting(target_mesh)
+    disable_local_face_shadow_casting(target_mesh, profile)
     unreal.EditorAssetLibrary.save_loaded_asset(target_mesh, False)
     log(f"Created character mesh with {assigned}/{len(slots)} NPR slots")
     return target_mesh
 
 
-def update_preview_level(target_mesh):
+def update_preview_level(target_mesh, profile):
     if not unreal.EditorAssetLibrary.does_asset_exist(PREVIEW_MAP):
         return 0
     unreal.EditorLoadingAndSavingUtils.load_map(PREVIEW_MAP)
@@ -894,13 +1067,19 @@ def update_preview_level(target_mesh):
     accepted_meshes = {SOURCE_MESH_ASSET, TARGET_MESH_ASSET}
     actor_subsystem = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     for actor in actor_subsystem.get_all_level_actors():
+        actor_tags = {str(tag) for tag in actor.get_editor_property("tags")}
+        if "ShigureOriginal" in actor_tags:
+            continue
         actor_updated = False
         existing = actor.get_components_by_class(unreal.ShigureShaderCharacterComponent)
         for component in actor.get_components_by_class(unreal.SkeletalMeshComponent):
             current = component.get_skeletal_mesh_asset()
             current_path = current.get_path_name().split(".")[0] if current else ""
-            is_outline_component = "outline" in component.get_name().lower()
-            if not is_outline_component and current and current_path in accepted_meshes:
+            component_name = component.get_name().lower()
+            is_auxiliary_component = (
+                "outline" in component_name or "facefeatureoverlay" in component_name
+            )
+            if not is_auxiliary_component and current and current_path in accepted_meshes:
                 actor.modify()
                 component.modify()
                 component.set_skeletal_mesh(target_mesh)
@@ -910,6 +1089,7 @@ def update_preview_level(target_mesh):
             renderer = existing[0] if existing else unreal.ShigureShaderBlueprintLibrary.add_renderer_component(actor)
             if renderer:
                 renderer.modify()
+                renderer.set_editor_property("character_profile", profile)
                 renderer.set_editor_property("outline_width", 0.16)
                 renderer.set_editor_property("warm_cool_blend", 0.58)
                 renderer.set_editor_property(
@@ -930,8 +1110,14 @@ def main():
             "Set SHIGURE_SOURCE_MESH_ASSET to a project-local Skeletal Mesh asset path."
         )
     asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
-    clear_generated_directory(MODEL_ROOT)
-    unreal.EditorAssetLibrary.make_directory(INSTANCE_PATH)
+    source_mesh = unreal.load_asset(SOURCE_MESH_ASSET)
+    if not source_mesh:
+        raise RuntimeError(f"Source mesh not found: {SOURCE_MESH_ASSET}")
+    profile = load_or_create_character_profile(asset_tools, source_mesh)
+    # Keep the generated Skeletal Mesh package stable so actors in saved maps do
+    # not lose their asset reference during a material-only rebuild.
+    unreal.EditorAssetLibrary.make_directory(MODEL_ROOT)
+    clear_generated_directory(INSTANCE_PATH)
     unreal.EditorAssetLibrary.make_directory(CHARACTER_PATH)
 
     body_defaults = {
@@ -995,19 +1181,20 @@ def main():
             )
         log("Reusing shared plugin materials; only this character's generated assets will change")
 
-    source_mesh = unreal.load_asset(SOURCE_MESH_ASSET)
-    if not source_mesh:
-        raise RuntimeError(f"Source mesh not found: {SOURCE_MESH_ASSET}")
-    source_to_target = create_instances(masters, source_mesh)
-    target_mesh = create_character_mesh(source_to_target)
+    source_to_target = create_instances(masters, source_mesh, profile)
+    target_mesh = create_character_mesh(source_mesh, source_to_target, profile)
     if UPDATE_PLACED_ACTORS:
-        updated = update_preview_level(target_mesh)
+        updated = update_preview_level(target_mesh, profile)
     else:
         updated = 0
         log("Skipped placed-actor updates (set SHIGURE_UPDATE_PLACED_ACTORS=1 to opt in)")
     unreal.EditorAssetLibrary.save_directory(PLUGIN_ROOT, False, True)
     unreal.EditorAssetLibrary.save_directory(PROJECT_ROOT, False, True)
-    log(f"DONE: {len(source_to_target)} instances, {updated} placed mesh component(s)")
+    unreal.EditorAssetLibrary.save_directory(PROFILE_ROOT, False, True)
+    log(
+        f"DONE: {len(source_to_target)} instances, {updated} placed mesh component(s), "
+        f"profile {profile.get_path_name()}"
+    )
 
 
 main()
