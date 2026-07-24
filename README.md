@@ -1,7 +1,25 @@
 # ShigureShader
 
-UE 5.5向けのキャラクターNPRプラグインです。Unreal Engine本体やVRM4Uの
-ソースコードは変更しません。
+UE 5.5〜5.8向けのキャラクターNPRプラグインです。macOSに加えてWindows
+（Win64）でも利用できます。Unreal Engine本体やVRM4Uのソースコードは変更しません。
+
+## 対応環境
+
+- Unreal Engine 5.5〜5.8
+- Windows Win64 / macOS
+- UE 5.8.1 Win64ではEditor・Development・Shippingの各ターゲットをビルド確認済み
+
+GitHubから取得する版はソースプラグインです。Windowsで初回起動時にビルドを求められる場合は、
+Visual Studio 2022の「C++によるゲーム開発」を導入するか、次のコマンドで配布用プラグインを
+事前ビルドできます。
+
+```powershell
+pwsh -File .\Scripts\BuildPlugin-Win64.ps1 `
+  -EngineRoot C:\UnrealEngine\UE5.8 `
+  -OutputDir C:\Temp\ShigureShader-UE5.8-Win64
+```
+
+出力先は既存ファイルを上書きしない空のフォルダを指定してください。
 
 ## レンダリング構成
 
@@ -124,5 +142,5 @@ Faceは`NPR_AmbientFillStrength = 0.36`を使用します。
 
 - `Shaders/Private/ShigureShaderCharacter.ush`: 部位別HLSL
 - `Source/ShigureShader`: Character Profile、ランタイムのライト同期と輪郭メッシュ
-- `Source/ShigureShaderEditor`: UE 5.5 Pythonで非公開のWPO接続だけを補助
+- `Source/ShigureShaderEditor`: UE 5.5〜5.8のPythonで非公開のWPO接続だけを補助
 - `Content/Python/build_shigure_shader.py`: Profile・マスター材・MI・複製VRMの自動生成
