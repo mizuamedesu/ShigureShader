@@ -1,14 +1,18 @@
 {
 	"FileVersion": 3,
-	"Version": 1,
-	"VersionName": "1.0.0",
+	"Version": 2,
+	"VersionName": "1.1.0",
 	"FriendlyName": "Shigure Shader",
-	"Description": "Portable character NPR rendering for VRM assets without Unreal Engine source modifications.",
+	"Description": "Portable UE 5.5-5.8 character NPR rendering for VRM assets on Windows and macOS without Unreal Engine source modifications.",
 	"Category": "Rendering",
 	"CreatedBy": "ShigureShader",
 	"CanContainContent": true,
 	"IsBetaVersion": true,
 	"Installed": false,
+	"SupportedTargetPlatforms": [
+		"Win64",
+		"Mac"
+	],
 	"Modules": [
     {
       "Name": "ShigureShader",

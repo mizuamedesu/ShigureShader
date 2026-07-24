@@ -3,6 +3,7 @@ Binaries/
 Intermediate/
 Saved/
 DerivedDataCache/
+dist/
 
 # Character source data is private and is never part of this plugin.
 SourceAssets/VRM/
